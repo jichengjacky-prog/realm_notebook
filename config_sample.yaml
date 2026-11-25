@@ -24,7 +24,7 @@ snakemake_bin:   "/home/ji.cheng4-umw/miniforge3/envs/realm_env/bin/snakemake"
 # ── Parameters ───────────────────────────────────────────────────────────────
 num_conformers:  400     # CDPKit conformers per ligand
 top_n:           200000    # top hits to keep
-batch_size:      10     # ligands per batch
+batch_size:      10     # target ligands per batch, keeping each Enamine subchunk together
 max_ligands:     10000    # max unique ligands in final output
 top_hits:        0       # limit input to top N shapedb hits (0 = all)
 atr:             -2.0    # fa_atr cutoff

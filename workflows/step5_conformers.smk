@@ -24,7 +24,7 @@ rule all:
 
 
 rule generate_conformers:
-    """Re-extract top-N ligand params and generate CDPKit conformers.
+    """Reuse top-N ligand params from round 1 and generate CDPKit conformers.
     Submits one LSF job per ligand internally via bsub, then waits for all."""
     input:
         batch_file  = lambda wildcards: batch_file_path(wildcards.batch_id),
@@ -170,12 +170,12 @@ from utils import create_test_params_dir, generate_and_add_conformers_to_test_pa
 
 create_test_params_dir(
     [(lig_name, conf_num, chunk, subchunk)], batch_dir, realm, enamine,
-    round_name='round2'
+    round_name='round2', source_round='round1'
 )
 ok = generate_and_add_conformers_to_test_params(
     batch_dir, [(lig_name, conf_num, chunk, subchunk)], realm, enamine,
     num_conformers=num_conf, round_name='round2',
-    conformator_sif=sif_conformer
+    conformator_sif=sif_conformer, source_round='round1'
 )
 # Report the REAL outcome and fail loudly.  The old code printed success
 # unconditionally, so a run in which every single conformer conversion failed

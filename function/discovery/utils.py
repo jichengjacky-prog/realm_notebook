@@ -11,6 +11,7 @@ Consolidates reusable logic from:
 
 import os
 import codecs
+from contextlib import closing
 import glob
 import locale
 import re
@@ -20,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -229,6 +231,34 @@ def generate_cdpkit_conformers(smiles, num_conformers):
 
 
 
+def _read_subchunk_params(enamine_path, chunk, subchunk, ligand_names):
+	"""Yield the requested shorthand params from one streaming archive read."""
+	superchunk, chunk = chunk_to_path(chunk)
+	archive_root = f"condensed_params_and_db_{subchunk}"
+	archive_path = os.path.join(enamine_path, superchunk, chunk, archive_root + ".tar.gz")
+	members = {
+		f"{archive_root}/single_conf_params/{name}_shorthand_params.txt": name
+		for name in ligand_names
+	}
+	try:
+		with tarfile.open(archive_path, "r|gz") as archive:
+			for member in archive:
+				name = member.name.removeprefix("./")
+				if name in members and member.isfile():
+					ligand_name = members.pop(name)
+					with archive.extractfile(member) as fh:
+						try:
+							shorthand = fh.read().decode()
+						except UnicodeDecodeError as exc:
+							print(f"ERROR: Invalid shorthand params in {archive_path}/{name}: {exc}")
+							continue
+					yield ligand_name, shorthand
+					if not members:
+						break
+	except (OSError, EOFError, tarfile.TarError) as exc:
+		print(f"ERROR: Failed to read {archive_path}: {exc}", file=sys.stderr)
+
+
 def extract_conformer_params(ligand_name, conf_num, chunk, subchunk, 
 							  enamine_path, tmp_root=None, output_dir=None):
 	"""Extract and fix a single conformer's params from the Enamine library.
@@ -241,25 +271,14 @@ def extract_conformer_params(ligand_name, conf_num, chunk, subchunk,
 		str (params text) if output_dir is None, or str (file path) if output_dir is given.
 		Returns None on failure.
 	"""
-	superchunk_str, chunk_str = chunk_to_path(chunk)
-	
-	# Pipe tar output directly to memory — no temp files on disk
-	tar_cmd = (
-		f"tar -xzf {enamine_path}/{superchunk_str}/{chunk_str}/"
-		f"condensed_params_and_db_{subchunk}.tar.gz "
-		f"condensed_params_and_db_{subchunk}/single_conf_params/"
-		f"{ligand_name}_shorthand_params.txt "
-		f"--strip-components=2 -O"
-	)
-	result = subprocess.run(tar_cmd, shell=True, capture_output=True, text=True)
-	if result.returncode != 0 or not result.stdout:
+	with closing(_read_subchunk_params(enamine_path, chunk, subchunk, [ligand_name])) as members:
+		_, shorthand = next(members, (None, ""))
+	if not shorthand:
 		print(f"ERROR: Failed to extract params for {ligand_name}_{conf_num}")
-		if result.stderr:
-			print(result.stderr, file=sys.stderr, end="")
 		return None
 	
 	# All processing is in-memory from here — no intermediate files
-	params_text = extract_single_param_text(result.stdout, conf_num)
+	params_text = extract_single_param_text(shorthand, conf_num)
 	if not params_text:
 		print(f"ERROR: Failed to extract conformer {conf_num} for {ligand_name}")
 		return None
@@ -371,7 +390,8 @@ def generate_conformers_and_params_cdpkit(ligand_name, smiles, output_dir,
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def create_test_params_dir(ligands_list, batch_dir, realm_location, enamine_path, tmp_root=None, round_name="round1"):
+def create_test_params_dir(ligands_list, batch_dir, realm_location, enamine_path,
+                           tmp_root=None, round_name="round1", source_round=None):
 	"""Create per-ligand subdirectories under batch_dir/<round_name>/.
 	
 	Structure:
@@ -382,85 +402,73 @@ def create_test_params_dir(ligands_list, batch_dir, realm_location, enamine_path
 	            patches.txt
 	            exclude_pdb_component_list.txt
 	
-	Returns the list of ligand subdirs created.
+Extracts the missing params for each subchunk together. If source_round is
+set, first looks for the selected conformer in that round. Returns the list
+of ligand subdirs created.
 	"""
 	lig_dirs = []
-	failed_ligands = []
 	round_dir = os.path.join(batch_dir, round_name)
-	
+	archive_requests = {}
+	params_files = []
+
 	for ligand_name, conf_num, chunk, subchunk in ligands_list:
-		# Per-ligand directory: batch_dir/<round_name>/<ligand_name>/
 		lig_dir = os.path.join(round_dir, ligand_name)
 		tp_dir = os.path.join(lig_dir, "test_params")
 		os.makedirs(tp_dir, exist_ok=True)
-		
-		# Create support files in test_params
-		run_cmd("touch exclude_pdb_component_list.txt patches.txt", cwd=tp_dir)
-
-		# Skip if params file already exists and is intact (non-empty)
-		expected_params = os.path.join(tp_dir, f"{ligand_name}_{conf_num}.params")
-		if os.path.isfile(expected_params) and os.path.getsize(expected_params) > 0:
-			print(f"SKIP: {expected_params} already exists and intact")
-			res_types_file = os.path.join(tp_dir, "residue_types.txt")
-			params_entry = f"{ligand_name}_{conf_num}.params"
-			if not os.path.exists(res_types_file):
-				with open(res_types_file, "w") as fh:
-					fh.write("## atom_type_set and mm-atom_type_set for Rosetta\n")
-					fh.write("TYPE_SET_MODE full_atom\n")
-					fh.write("ATOM_TYPE_SET fa_standard\n")
-					fh.write("ELEMENT_SET default\n")
-					fh.write("MM_ATOM_TYPE_SET fa_standard\n")
-					fh.write("ORBITAL_TYPE_SET fa_standard\n")
-					fh.write("## Params files\n")
-					fh.write(params_entry + "\n")
-			else:
-				# Only append if entry not already present (idempotent)
-				with open(res_types_file, "r") as fh:
-					existing = fh.read()
-				if params_entry not in existing:
-					with open(res_types_file, "a") as fh:
-						fh.write(params_entry + "\n")
-			lig_dirs.append(lig_dir)
+		params_name = f"{ligand_name}_{conf_num}.params"
+		params_file = os.path.join(tp_dir, params_name)
+		params_files.append((lig_dir, params_file))
+		if os.path.isfile(params_file) and os.path.getsize(params_file) > 0:
 			continue
-		
-		try:
-			params_file = extract_conformer_params(
-				ligand_name, conf_num, chunk, subchunk, enamine_path,
-				batch_dir, output_dir=tp_dir
-			)
-			
-			if params_file:
-				# Write per-ligand residue_types.txt in test_params/
-				res_types_file = os.path.join(tp_dir, "residue_types.txt")
-				params_entry = f"{ligand_name}_{conf_num}.params"
-				if not os.path.exists(res_types_file):
-					with open(res_types_file, "w") as fh:
-						fh.write("## atom_type_set and mm-atom_type_set for Rosetta\n")
-						fh.write("TYPE_SET_MODE full_atom\n")
-						fh.write("ATOM_TYPE_SET fa_standard\n")
-						fh.write("ELEMENT_SET default\n")
-						fh.write("MM_ATOM_TYPE_SET fa_standard\n")
-						fh.write("ORBITAL_TYPE_SET fa_standard\n")
-						fh.write("## Params files\n")
-						fh.write(params_entry + "\n")
-				else:
-					# Only append if entry not already present (idempotent)
-					with open(res_types_file, "r") as fh:
-						existing = fh.read()
-					if params_entry not in existing:
-						with open(res_types_file, "a") as fh:
-							fh.write(params_entry + "\n")
-				
-				lig_dirs.append(lig_dir)
-			else:
-				failed_ligands.append(f"{ligand_name}_{conf_num}")
-		
-		except Exception as e:
-			print(f"ERROR processing {ligand_name}_{conf_num}: {e}")
-			failed_ligands.append(f"{ligand_name}_{conf_num}")
-	
+		if source_round:
+			source = os.path.join(batch_dir, source_round, ligand_name, "test_params", params_name)
+			if os.path.isfile(source) and os.path.getsize(source) > 0:
+				shutil.copyfile(source, params_file)
+				continue
+		requests = archive_requests.setdefault((chunk, subchunk), {})
+		requests.setdefault(ligand_name, {})[conf_num] = params_file
+
+	for (chunk, subchunk), requests in archive_requests.items():
+		for name, shorthand in _read_subchunk_params(enamine_path, chunk, subchunk, requests):
+			for conf_num, params_file in requests[name].items():
+				try:
+					params_text = extract_single_param_text(shorthand, conf_num)
+					if params_text:
+						params_text = fix_params_spacing_text(params_text)
+						with open(params_file, "w") as fh:
+							fh.write(params_text)
+				except (OSError, ValueError, IndexError) as exc:
+					print(f"ERROR processing {name}_{conf_num}: {exc}")
+
+	failed_ligands = 0
+	for lig_dir, params_file in params_files:
+		if not os.path.isfile(params_file) or os.path.getsize(params_file) == 0:
+			print(f"ERROR: Failed to extract {os.path.basename(params_file)}")
+			failed_ligands += 1
+			continue
+		tp_dir = os.path.dirname(params_file)
+		for name in ("exclude_pdb_component_list.txt", "patches.txt"):
+			with open(os.path.join(tp_dir, name), "a"):
+				pass
+		res_types_file = os.path.join(tp_dir, "residue_types.txt")
+		params_name = os.path.basename(params_file)
+		with open(res_types_file, "a+") as fh:
+			fh.seek(0)
+			entries = fh.read().splitlines()
+			if not entries:
+				fh.write("## atom_type_set and mm-atom_type_set for Rosetta\n")
+				fh.write("TYPE_SET_MODE full_atom\n")
+				fh.write("ATOM_TYPE_SET fa_standard\n")
+				fh.write("ELEMENT_SET default\n")
+				fh.write("MM_ATOM_TYPE_SET fa_standard\n")
+				fh.write("ORBITAL_TYPE_SET fa_standard\n")
+				fh.write("## Params files\n")
+			if params_name not in entries:
+				fh.write(params_name + "\n")
+		lig_dirs.append(lig_dir)
+
 	if failed_ligands:
-		print(f"WARNING: Failed to process {len(failed_ligands)} ligands")
+		print(f"WARNING: Failed to process {failed_ligands} ligands")
 	
 	return lig_dirs
 
@@ -468,7 +476,7 @@ def create_test_params_dir(ligands_list, batch_dir, realm_location, enamine_path
 def generate_and_add_conformers_to_test_params(batch_dir, ligands_list, 
 											   realm_location, enamine_path,
 											   num_conformers=150, tmp_root=None, round_name="round2",
-											   conformator_sif=None):
+											   conformator_sif=None, source_round=None):
 	"""Generate CDPKit conformers and add to per-ligand test_params subdirs.
 	
 	Conformers are placed in:
@@ -501,10 +509,17 @@ def generate_and_add_conformers_to_test_params(batch_dir, ligands_list,
 			
 			print(f"Generating {num_conformers} CDPKit conformers for {ligand_name}...")
 			
-			# Extract original conformer params (returns text, no file written)
-			params_text = extract_conformer_params(
-				ligand_name, conf_num, chunk, subchunk, enamine_path, tmp_root=tmp_root
-			)
+			params_text = None
+			if source_round:
+				original_params = os.path.join(batch_dir, source_round, ligand_name, "test_params",
+				                               f"{ligand_name}_{conf_num}.params")
+				if os.path.isfile(original_params):
+					with open(original_params) as fh:
+						params_text = fh.read()
+			if not params_text:
+				params_text = extract_conformer_params(
+					ligand_name, conf_num, chunk, subchunk, enamine_path, tmp_root=tmp_root
+				)
 			
 			if not params_text:
 				print(f"WARNING: Could not extract params for {ligand_name}, skipping conformer generation")

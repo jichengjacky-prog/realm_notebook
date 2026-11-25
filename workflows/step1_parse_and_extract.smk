@@ -37,38 +37,52 @@ if os.path.exists(PARSE_DONE_FLAG):
         os.remove(PARSE_DONE_FLAG)
 
 if should_parse:
-    entries = []
+    archive_groups = {}
+    entry_count = 0
     with open(SHAPEDB_LIST, "r") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
-            if TOP_HITS > 0 and len(entries) >= TOP_HITS:
+            if TOP_HITS > 0 and entry_count >= TOP_HITS:
                 break
             fields = [f.strip() for f in line.split(",")]
             if len(fields) < 4:
                 continue
             score, ligand_conf, chunk, subchunk = fields[:4]
-            ligand_name = "_".join(ligand_conf.split("_")[:-1])
-            conf_num = int(ligand_conf.split("_")[-1])
-            entries.append((float(score), ligand_name, conf_num, chunk, subchunk))
+            float(score)  # Validate the input score before accepting the hit.
+            ligand_name, _, conf_num = ligand_conf.rpartition("_")
+            archive_groups.setdefault((chunk, subchunk), []).append((ligand_name, int(conf_num)))
+            entry_count += 1
 
     batch_ids = []
+
+    def write_batch(batch):
+        batch_id = len(batch_ids)
+        path = batch_file_path(batch_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            for (chunk, subchunk), ligands in batch:
+                for name, conf_num in ligands:
+                    fh.write(f"{name},{conf_num},{chunk},{subchunk}\n")
+        batch_ids.append(batch_id)
+
+    # Pack whole archives in first-hit order. A group larger than BATCH_SIZE
+    # gets its own batch so two workers never share its archive in this run.
     batch = []
-    for i, (score, lig, cn, ch, sc) in enumerate(entries):
-        batch.append((lig, cn, ch, sc))
-        if len(batch) >= BATCH_SIZE or i == len(entries) - 1:
-            batch_id = len(batch_ids)
-            bf_path = batch_file_path(batch_id)
-            os.makedirs(os.path.dirname(bf_path), exist_ok=True)
-            with open(bf_path, "w") as fh:
-                for l, c, h, s in batch:
-                    fh.write(f"{l},{c},{h},{s}\n")
-            batch_ids.append(batch_id)
+    batch_size = 0
+    for archive, ligands in archive_groups.items():
+        if batch and batch_size + len(ligands) > BATCH_SIZE:
+            write_batch(batch)
             batch = []
+            batch_size = 0
+        batch.append((archive, ligands))
+        batch_size += len(ligands)
+    if batch:
+        write_batch(batch)
 
     with open(PARSE_DONE_FLAG, "w") as f:
-        f.write(f"{len(batch_ids)} batches, {len(entries)} entries\n")
+        f.write(f"{len(batch_ids)} batches, {entry_count} entries\n")
 
 # Use batch_ids from the parsing step (or resume branch) directly.
 # discover_batch_ids() looks for extract_params.done files which are
