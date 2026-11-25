@@ -11,9 +11,11 @@ Consolidates reusable logic from:
 
 import os
 import codecs
+import glob
 import locale
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import subprocess
@@ -860,39 +862,90 @@ def fix_params_spacing(params_file, output_dir=None):
 		return None
 
 
+def _molfile_params_containers(realm_location, conformator_sif=None):
+    """Containers that can run molfile_to_params.py, best candidate first.
+
+    Returns a list of (sif_path, script_path_inside_container) pairs for SIFs
+    that actually exist on disk.  Previously only conformator_container.sif was
+    considered; when that image was absent the code silently fell back to a bare
+    `molfile_to_params.py` call, which is not on PATH, so every conformer failed
+    conversion while the pipeline still reported success.  The Rosetta images
+    ship the same script at Rosetta's own path, so use them as a fallback.
+    """
+    sif_dir = os.path.join(realm_location, "sif")
+    candidates = []
+    if conformator_sif:
+        candidates.append(
+            (conformator_sif, "/conformator_for_container/molfile_to_params.py")
+        )
+    candidates.append(
+        (os.path.join(sif_dir, "conformator_container.sif"),
+         "/conformator_for_container/molfile_to_params.py")
+    )
+    preferred = [
+        "rosetta_condensed_9_4_2026_optimized.sif",
+        "rosetta_condensed_8_24_2026.sif",
+    ]
+    ordered = [os.path.join(sif_dir, n) for n in preferred]
+    ordered += [p for p in sorted(glob.glob(os.path.join(sif_dir, "rosetta*.sif")))
+                if p not in ordered]
+    for sif in ordered:
+        candidates.append(
+            (sif, "/rosetta/source/scripts/python/public/molfile_to_params.py")
+        )
+
+    out = []
+    seen = set()
+    for sif, inner in candidates:
+        if sif in seen or not os.path.exists(sif):
+            continue
+        seen.add(sif)
+        out.append((sif, inner))
+    return out
+
+
 def convert_conformer_to_params(sdf_path, ligand_name, conf_idx, output_dir,
                                  realm_location, conformator_sif=None):
-    """Convert an SDF conformer to Rosetta .params using molfile_to_params.py."""
+    """Convert an SDF conformer to Rosetta .params using molfile_to_params.py.
+
+    Runs the script inside a container (it needs Rosetta's bundled python), and
+    tries every available image before giving up, so a missing
+    conformator_container.sif degrades to the Rosetta image instead of failing
+    silently.
+    """
     params_name = f"{ligand_name}_{conf_idx}"
     sdf_abs = os.path.abspath(sdf_path)
     output_abs = os.path.abspath(output_dir)
     params_file = os.path.join(output_abs, f"{params_name}.params")
+    sdf_dir = os.path.dirname(sdf_abs)
 
-    # Run molfile_to_params inside the conformator container (needs rosetta_py)
-    if conformator_sif is None:
-        conformator_sif = os.path.join(realm_location, "sif", "conformator_container.sif")
-    if os.path.exists(conformator_sif):
-        sdf_dir = os.path.dirname(sdf_abs)
-        params_cmd = (
-            f"singularity exec --bind {sdf_dir} {conformator_sif} python "
-            f"/conformator_for_container/molfile_to_params.py {sdf_abs} "
-            f"-n {params_name} --keep-names --long-names --clobber --no-pdb"
+    containers = _molfile_params_containers(realm_location, conformator_sif)
+    if not containers:
+        print(
+            f"ERROR: no container image with molfile_to_params.py found under "
+            f"{os.path.join(realm_location, 'sif')} — cannot build {params_name}"
         )
-    else:
-        params_cmd = (
-            f"molfile_to_params.py {sdf_abs} "
-            f"-n {params_name} --keep-names --long-names --clobber --no-pdb"
-        )
-
-    rc = run_cmd(params_cmd, cwd=output_abs)
-    if rc != 0 or not os.path.exists(params_file):
-        print(f"WARNING: molfile_to_params failed for {params_name}")
         return None
 
-    # Fix spacing so Rosetta can parse the file correctly
-    fix_params_spacing(params_file)
+    last_failure = None
+    for sif, inner_script in containers:
+        params_cmd = (
+            f"singularity exec --bind {sdf_dir} {sif} python "
+            f"{inner_script} {sdf_abs} "
+            f"-n {params_name} --keep-names --long-names --clobber --no-pdb"
+        )
+        rc = run_cmd(params_cmd, cwd=output_abs)
+        if rc == 0 and os.path.exists(params_file):
+            # Fix spacing so Rosetta can parse the file correctly
+            fix_params_spacing(params_file)
+            return params_file
+        last_failure = (os.path.basename(sif), inner_script, rc)
 
-    return params_file
+    print(
+        f"WARNING: molfile_to_params failed for {params_name} "
+        f"(tried {len(containers)} container(s); last={last_failure})"
+    )
+    return None
 
 # ---------------------------------------------------------------------------
 # Condensed params extraction
@@ -902,6 +955,17 @@ def extract_single_param_text(condensed_text, conf_identifier):
 	"""Extract a single conformer's params from condensed text content (in-memory).
 	Takes the full text of a condensed params file, returns the .params content
 	as a string for the chosen conformer, or None on failure."""
+	# conf_identifier must be an int.  It arrives as a str from the batch-file
+	# and CLI plumbing (extract_conformer_params passes conf_num straight
+	# through, and step5 reads it from a CSV), which made the indexed lookup
+	# below raise "unsupported operand type(s) for -: 'str' and 'int'" — but
+	# only for ligands whose condensed file has non-conserved, multi-conformer
+	# data lines, so the failure looked intermittent.
+	try:
+		conf_identifier = int(conf_identifier)
+	except (TypeError, ValueError):
+		print(f"ERROR: invalid conf_identifier {conf_identifier!r} (expected an integer)")
+		return None
 	condense_dict = {}
 	in_keys = False
 	in_params = False
@@ -1042,6 +1106,8 @@ def parse_placement_scores(pdb_path, residue_index_dict=None):
 				# ddG
 				if line.startswith("Scoring: Post-HighResDock system ddG:"):
 					scores["ddg"] = float(line.split()[-1].strip())
+				elif line.startswith("REMARK 666 Contact priority bonus "):
+					scores["contact_priority_bonus"] = float(line.split()[-1])
 
 				# Total motifs
 				elif line.startswith("Placement motifs: Total motifs made:"):
@@ -1102,6 +1168,8 @@ def compute_weighted_total(scores_dict, score_weights=None):
 		"closest_autodock_recovery_ddg": 0.0,
 		"strain_energy": 0.0,
 	}
+	if "contact_priority_bonus" in scores_dict:
+		defaults["contact_priority_bonus"] = 1.0
 	if score_weights:
 		defaults.update(score_weights)
 
@@ -1258,7 +1326,7 @@ def write_empty_scores_marker(work_dir):
 def run_rosetta_discovery_search(target_pdb, anchor_residue_string, motifs_file,
 								  test_params_dir,discovery_root, atr, rep, ddg,
 								  extra_args_file=None, work_dir=None,
-								  rosetta_sif=None):
+								  rosetta_sif=None, priority_donors=""):
 	"""Run a single Rosetta ligand discovery search.
 
 	Writes a Rosetta args file, executes the search via singularity, and
@@ -1274,6 +1342,7 @@ def run_rosetta_discovery_search(target_pdb, anchor_residue_string, motifs_file,
 		extra_args_file:        optional file with additional Rosetta args
 		work_dir:               working directory (default: current directory)
 		rosetta_sif:            path to Rosetta SIF (default: auto-detected)
+		priority_donors:        optional pair of Rosetta pose index and donor atom labels
 
 	Returns:
 		True on success, False on failure.
@@ -1386,7 +1455,11 @@ def run_rosetta_discovery_search(target_pdb, anchor_residue_string, motifs_file,
 		# Run placement scoring
 		score_script = os.path.join(discovery_root, "function", "rosetta",
 									"score_placed_ligands_with_filtering.py")
-		run_cmd("python " + score_script)
+		score_command = [sys.executable, score_script]
+		if priority_donors:
+			score_command.extend(["--priority-donors", priority_donors])
+		if run_cmd(shlex.join(score_command)) != 0 and priority_donors:
+			return False
 
 		# Copy score CSVs up one level
 		run_cmd("cp *csv .. 2>/dev/null; true")

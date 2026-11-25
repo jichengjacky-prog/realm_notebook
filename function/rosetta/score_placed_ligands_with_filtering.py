@@ -10,12 +10,17 @@ Usage (called from within the placements/ directory):
     python score_placed_ligands_with_filtering.py
 """
 
+import argparse
 import os
 import re
 import sys
+from pathlib import Path
 
 # ── Configuration ──────────────────────────────────────────────────────────
 MINIMUM_REAL_MOTIF_RATIO = 0.25  # placements below this ratio are ignored
+CONTACT_BONUS = 1.0
+CONTACT_BONUS_REMARK = "REMARK 666 Contact priority bonus "
+UTILS_DIR = str(Path(__file__).resolve().parents[2] / "utils")
 
 # Score: ddg only  ─  score = -ddg  (higher = better)
 #   ddg is negative (more negative = better binding), so -ddg makes it positive.
@@ -59,6 +64,8 @@ def parse_placement_scores(pdb_path):
                 # ddG
                 if line.startswith("Scoring: Post-HighResDock system ddG:"):
                     scores["ddg"] = float(line.split()[-1].strip())
+                elif line.startswith(CONTACT_BONUS_REMARK):
+                    scores["contact_priority_bonus"] = float(line.split()[-1])
 
                 # Total motifs
                 elif line.startswith("Placement motifs: Total motifs made:"):
@@ -110,6 +117,8 @@ def compute_weighted_total(scores_dict, weights=None):
         "hbond_motif_count": 1.0,
         "hbond_motif_energy_sum": 1.0,
     }
+    if "contact_priority_bonus" in scores_dict:
+        defaults["contact_priority_bonus"] = 1.0
     defaults.update(weights)
 
     raw_total = 0.0
@@ -127,7 +136,42 @@ def compute_weighted_total(scores_dict, weights=None):
 
 # ── Main ───────────────────────────────────────────────────────────────────
 
+def donor_pair(value):
+    labels = re.fullmatch(r"([1-9]\d*):([A-Z0-9]+),([1-9]\d*):([A-Z0-9]+)", value)
+    if not labels or labels[1] == labels[3]:
+        raise argparse.ArgumentTypeError("expected two distinct pose indices and donor atoms, e.g. 246:OH,257:OH")
+    return (int(labels[1]), labels[2]), (int(labels[3]), labels[4])
+
+
+def has_priority_pair(path, sites):
+    if UTILS_DIR not in sys.path:
+        sys.path.insert(0, UTILS_DIR)
+    from check_hbonds_in_placements import detect_hbonds, parse_pdb
+
+    atoms, _ = parse_pdb(Path(path))
+    receptor = [atom for atom in atoms if not atom.is_hetero]
+    ligand = [atom for atom in atoms if atom.is_hetero]
+    residues = list(dict.fromkeys(atom.residue_key for atom in receptor if atom.name == "CA"))
+    if max(index for index, _ in sites) > len(residues):
+        raise ValueError(f"Placement has too few receptor residues for the priority donor pair: {path}")
+    donors = [(residues[index - 1], name) for index, name in sites]
+    donor_residues = {residue for residue, _ in donors}
+    pocket = [atom for atom in receptor if atom.residue_key in donor_residues]
+    acceptors = {donor: set() for donor in donors}
+    for bond in detect_hbonds(pocket, ligand, max_da=3.5, max_ha=float("inf"), min_angle=120):
+        donor = bond["donor"]
+        label = (donor.residue_key, donor.name)
+        acceptor = bond["acceptor"]
+        if bond["direction"] == "protein_donor" and label in acceptors and acceptor.element == "O":
+            acceptors[label].add(acceptor.serial)
+    first, second = (acceptors[donor] for donor in donors)
+    return bool(first and second and len(first | second) >= 2)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--priority-donors", type=donor_pair)
+    args = parser.parse_args()
     location = os.getcwd()
     print(f"Scoring placements in: {location}")
 
@@ -171,6 +215,11 @@ def main():
                 f"real_motif_ratio={parsed['real_motif_ratio']:.4f} < {MINIMUM_REAL_MOTIF_RATIO}"
             )
             continue
+
+        if args.priority_donors and not parsed.get("contact_priority_bonus") and has_priority_pair(pdb_path, args.priority_donors):
+            parsed["contact_priority_bonus"] = CONTACT_BONUS
+            with open(pdb_path, "a") as fh:
+                fh.write(f"\n{CONTACT_BONUS_REMARK}{CONTACT_BONUS:.6f}\n")
 
         raw_total, weighted_total, breakdown = compute_weighted_total(
             parsed, SCORE_WEIGHTS

@@ -1,9 +1,39 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 # STEP 6: Rosetta discovery round 2 — CDPKit conformers, per-ligand LSF jobs
 #
+# Shape (same as step 2): one CONTROLLER job per batch, which bundles the
+# batch's pending ligands into groups of CHUNK_SIZE=10 and submits each group
+# as an LSF job ARRAY [1-N].  One array element == one ligand, so the 10
+# bundled ligands run in PARALLEL.  The controller then waits for its arrays
+# and writes batch_<id>/rosetta_round2.done.
+#
+# CONCURRENCY: the controller declares load=10, so with `--resources load=L`
+# a slice runs floor(L/10) controllers, each holding up to 10 live array
+# elements.  Across N slice drivers:
+#
+#     controllers ~= N_slices * floor(L/10)
+#     live jobs   ~= controllers * (1 + mean ligands per batch)   [mean ~4.6]
+#
+# run_pipeline.sh uses 12 slices and L=190, giving 228 controllers and roughly
+# 1,280 live jobs -- near this cluster's per-user ceiling (short JL/U=512 +
+# long JL/U=800 = 1,312).  Sizing on the MEAN matters: batches here hold 4.6
+# ligands on average (median 3), so assuming 10 elements per controller badly
+# under-fills the cluster.
+#
+# The per-batch maximum is 24 ligands, so a single controller can transiently
+# hold 24 elements.  That tail is bounded by the admission control inside the
+# controller, which refuses to submit an array that would push this user's live
+# job count past `max_total_jobs` (shared_config.smk, default 1250).  Raise
+# `--resources load` to saturate the cluster; admission control keeps the total
+# legal, and rejected submissions are reported loudly rather than swallowed.
+#
 # Run:  snakemake -s workflows/step6_rosetta2.smk \
-#           --configfile yaml/config_state3.yaml --profile profile/lsf \
-#           --resources load=150
+#           --configfile yaml/config_state4_r2.yaml --profile profile/lsf \
+#           --keep-going --rerun-incomplete --resources load=190
+#
+# NOTE: pass --config batch_start=N batch_end=M unless you want all batches.
+# Without it, discover_batch_ids() falls back to glob_wildcards(), which
+# os.walk()s the whole tmp tree (tens of millions of directories).
 # ═══════════════════════════════════════════════════════════════════════════════
 
 import os
@@ -15,6 +45,12 @@ include: "shared_config.smk"
 BATCH_IDS = discover_batch_ids("batch_{batch_id}", "conformers_generated.done")
 
 STEP6_DONE = os.path.join(OUTPUT_DIR, ".step6_rosetta2.done")
+# Sliced runs report only their own completion. The pipeline controller
+# writes the global marker after every slice has completed successfully.
+if BATCH_START >= 0 and BATCH_END > BATCH_START:
+    STEP6_DONE = os.path.join(
+        OUTPUT_DIR, f".step6_rosetta_round2_slice_{BATCH_START}_{BATCH_END}.done"
+    )
 
 
 # ── Rules ─────────────────────────────────────────────────────────────────
@@ -40,12 +76,15 @@ rule rosetta_discovery_round2:
         rep             = str(REP),
         ddg             = str(DDG),
         extra_params    = EXTRA_PARAMS,
+        priority_donors = PRIORITY_DONORS,
         tmp_root        = TMP_ROOT,
+        max_total_jobs  = MAX_TOTAL_JOBS,
         rosetta_queue   = LSF_QUEUE_ROSETTA,
         default_queue   = LSF_QUEUE_DEFAULT,
         rosetta_walltime = LSF_WALLTIME_ROSETTA,
         python_bin      = PYTHON_BIN,
         sif_rosetta     = SIF_ROSETTA,
+        rosetta_mem_mb  = LSF_MEM_MB_ROSETTA,
         batches_dir     = BATCHES_DIR,
     resources:
         load=10,
@@ -196,28 +235,38 @@ for base, res in out.items():
         echo "Total pending ligands: ${{#PENDING_LIGS[@]}}"
 
         # ── Bundle into chunks of 10, submit as LSF job arrays ─────
+        # One array element per ligand (step2's shape): the 10 bundled ligands
+        # run in PARALLEL as elements [1-N], not serially.
         CHUNK_SIZE=10
         TOTAL_LIGS=${{#PENDING_LIGS[@]}}
         NUM_CHUNKS=$(( (TOTAL_LIGS + CHUNK_SIZE - 1) / CHUNK_SIZE ))
         ARRAY_JOB_IDS=()
+        FAILED_SUBMITS=0
 
         for ((chunk=0; chunk<NUM_CHUNKS; chunk++)); do
             START=$((chunk * CHUNK_SIZE))
             CHUNK_LIGS=("${{PENDING_LIGS[@]:$START:$CHUNK_SIZE}}")
             N=${{#CHUNK_LIGS[@]}}
 
-            # ── Queue check: wait if >5000 jobs already queued ──
-            # Rosetta jobs may land on either queue; count both.
+            # ── Admission control ─────────────────────────────────────────
+            # The master (Snakemake) decides how many CONTROLLERS may run, via
+            # --resources load.  It cannot bound the array ELEMENTS, because the
+            # controller submits those with bsub outside Snakemake's accounting.
+            # So each controller admits its own arrays only while the total of
+            # this user's live jobs stays under max_total_jobs.  That lets the
+            # master offer as much work as it likes (raise --resources load to
+            # saturate the cluster) while a fat batch -- up to 24 ligands here --
+            # can never overshoot the per-user limit on its own.
+            #
+            # `bjobs` with no arguments lists only this user's live jobs, which
+            # is exactly what LSF's per-user limit counts.
             while true; do
-                QUEUE_COUNT=0
-                for Q in {params.rosetta_queue}; do
-                    QUEUE_COUNT=$(( QUEUE_COUNT + $(bjobs -q "$Q" -noheader 2>/dev/null | wc -l) ))
-                done
-                if [ "$QUEUE_COUNT" -le 5000 ]; then
+                MY_JOBS=$(bjobs -noheader 2>/dev/null | wc -l)
+                if [ $(( MY_JOBS + N )) -le {params.max_total_jobs} ]; then
                     break
                 fi
-                echo "[$(date)] Queues '{params.rosetta_queue}' have $QUEUE_COUNT jobs (>5000), waiting 10 min before submitting chunk $((chunk+1))/$NUM_CHUNKS..."
-                sleep 600
+                echo "[$(date)] admission: $MY_JOBS live jobs + $N new would exceed {params.max_total_jobs} — waiting 60s before chunk $((chunk+1))/$NUM_CHUNKS"
+                sleep 60
             done
 
             # Build space-separated ligand list for script args
@@ -362,7 +411,8 @@ for residue in residues:
         '{params.atr}', '{params.rep}', '{params.ddg}',
         extra_args_file='{params.extra_params}' or None,
         work_dir=res_dir,
-        rosetta_sif=local_rosetta_sif
+        rosetta_sif=local_rosetta_sif,
+        priority_donors='{params.priority_donors}',
     )
     if not success:
         pdbs = glob.glob(os.path.join(res_dir, '*.pdb'))
@@ -398,10 +448,17 @@ PYEOF
             CHUNK_Q=""
             LOWEST_PENDING=""
             for Q in "${{QLIST[@]}}"; do
-                Q_JOB_IDS=$(bjobs -p -q "$Q" -o "jobid" -noheader 2>/dev/null)
-                Q_QUERY_STATUS=$?
+                # NOTE: `VAR=$(cmd)` is a simple command, so under `set -e` a
+                # failing bjobs aborted the whole controller immediately and the
+                # status check on the next line was dead code — a bare exit 1
+                # with no message.  Swallow the failure and branch on status.
+                Q_JOB_IDS=$(bjobs -p -q "$Q" -o "jobid" -noheader 2>/dev/null) \
+                    && Q_QUERY_STATUS=0 || Q_QUERY_STATUS=$?
                 if [ "$Q_QUERY_STATUS" -eq 0 ]; then
-                    Q_PENDING=$(printf '%s\n' "$Q_JOB_IDS" | sed '/^[[:space:]]*$/d' | wc -l)
+                    # Count only real job ids: when the queue is empty bjobs
+                    # prints "No pending job found in queue <q>" and returns 0,
+                    # which the old line-counting treated as one pending job.
+                    Q_PENDING=$(printf '%s\n' "$Q_JOB_IDS" | grep -cE '^[[:space:]]*[0-9]+[[:space:]]*$' || true)
                     echo "Queue $Q: $Q_PENDING of my jobs pending"
                     if [ -z "$LOWEST_PENDING" ] || [ "$Q_PENDING" -lt "$LOWEST_PENDING" ]; then
                         CHUNK_Q="$Q"
@@ -419,21 +476,37 @@ PYEOF
             fi
 
             ARRAY_JOB_NAME="smk_ros2_c${{chunk}}"
-            ARRAY_JOB_ID=$(bsub \
+            # Keep bsub's output: piping straight into `grep -oP '<\d+>'` throws
+            # the error text away, so a REJECTED submission (e.g. the per-user
+            # job limit) yielded an empty id that looked exactly like success.
+            # The array then never ran, the controller waited for ligands that
+            # would never finish, and the batch died with no explanation.
+            BSUB_OUT=$(bsub \
                 -W {params.rosetta_walltime} \
                 -q "$CHUNK_Q" \
-                -M 2000 \
+                -M {params.rosetta_mem_mb} \
                 -n 1 \
-                -R "{resources.lsf_host_select}span[hosts=1] rusage[mem=2000]" \
+                -R "{resources.lsf_host_select}span[hosts=1] rusage[mem={params.rosetta_mem_mb}]" \
                 -J "${{ARRAY_JOB_NAME}}[1-${{N}}]" \
                 -o "$BATCH_DIR/$ROUND/ros2_chunk_${{chunk}}_%I.out" \
                 -e "$BATCH_DIR/$ROUND/ros2_chunk_${{chunk}}_%I.err" \
                 {params.python_bin} -u "$CHUNK_SCRIPT" "$BATCH_DIR" "$ROUND" $LIG_LIST "$RES_MAP_FILE" \
-                2>&1 | grep -oP '<\d+>' | tr -d '<>' || true)
-            [ -n "$ARRAY_JOB_ID" ] && ARRAY_JOB_IDS+=("$ARRAY_JOB_ID")
-            echo "Submitted chunk $((chunk+1))/$NUM_CHUNKS: ${{ARRAY_JOB_NAME}}[1-${{N}}] ($ARRAY_JOB_ID) on queue $CHUNK_Q — ${{N}} ligands"
+                2>&1)
+            ARRAY_JOB_ID=$(printf '%s\n' "$BSUB_OUT" | grep -oP '<\d+>' | tr -d '<>' | head -1)
+            if [ -n "$ARRAY_JOB_ID" ]; then
+                ARRAY_JOB_IDS+=("$ARRAY_JOB_ID")
+                echo "Submitted chunk $((chunk+1))/$NUM_CHUNKS: ${{ARRAY_JOB_NAME}}[1-${{N}}] ($ARRAY_JOB_ID) on queue $CHUNK_Q — ${{N}} ligands"
+            else
+                echo "ERROR: bsub did not return an array job id for chunk $((chunk+1))/$NUM_CHUNKS: $BSUB_OUT"
+                FAILED_SUBMITS=$((FAILED_SUBMITS + 1))
+            fi
             sleep 1
         done
+
+        if [ "$FAILED_SUBMITS" -gt 0 ]; then
+            echo "ERROR: $FAILED_SUBMITS chunk(s) could not be submitted — NOT marking batch done"
+            exit 1
+        fi
 
         if [ ${{#ARRAY_JOB_IDS[@]}} -eq 0 ]; then
             echo "ERROR: No array jobs were submitted — NOT marking batch done"

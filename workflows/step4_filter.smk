@@ -39,6 +39,7 @@ rule filter_top_round1:
         max_ligands     = MAX_LIGANDS,
         min_motif_ratio = MIN_MOTIF_RATIO,
         tmp_root        = TMP_ROOT,
+        batches_dir     = BATCHES_DIR,
         python_bin      = PYTHON_BIN,
     resources:
         mem_mb=16000,
@@ -51,11 +52,10 @@ rule filter_top_round1:
     shell:
         """
         set -e
-        {params.python_bin} -c "
+        {params.python_bin:q} - <<'PYEOF' > {log:q} 2>&1
 import heapq, csv, glob, os
 
-output_dir = os.path.dirname(os.path.dirname('{params.tmp_root}'))
-batches_dir = os.path.join(output_dir, 'batches')
+batches_dir = '{params.batches_dir}'
 batch_ligands_global = set()
 for batch_dir in glob.glob(os.path.join('{params.tmp_root}', 'batch_*')):
     batch_name = os.path.basename(batch_dir)
@@ -112,18 +112,18 @@ print(f'  Read {{n_rows}} placement rows from {{n_files}} raw_scores.csv files a
 
 heap = []
 for base, (score, lig, mr) in seen.items():
-    entry = (-score, lig, score, mr)
+    entry = (score, lig, mr)
     if len(heap) < {params.max_ligands}:
         heapq.heappush(heap, entry)
-    elif score > -heap[0][0]:
+    elif score > heap[0][0]:
         heapq.heapreplace(heap, entry)
 
-top_ligands = {{lig for _, lig, _, _ in heap}}
+top_ligands = {{lig for _, lig, _ in heap}}
 print(f'  Top {{len(top_ligands)}} unique ligands kept from round 1')
 
 
 top_info = {{}}
-for _, lig, score, mr in heap:
+for score, lig, mr in heap:
     top_info[lig] = (score, mr)
 with open('{output.top_list}', 'w') as fh:
     fh.write('ligand,score,real_motif_ratio\\n')
@@ -135,7 +135,7 @@ print(f'  Wrote {{len(top_info)}} top ligands to {output.top_list}')
 # NOTE: the round-1 best anchor per ligand is NOT recorded here; step6
 # derives it from step3's scores_round1.csv (placement names embed the
 # residue, "res<N>_..."), keeping step4's output to the single top list.
-" > {log} 2>&1
+PYEOF
 
         # NOTE: round1/ temporary data is intentionally KEPT — nothing is
         # deleted by this step. Remove it manually once results are finalized.

@@ -29,23 +29,23 @@ MAX_CONCURRENT_SLICES=12  # max slices to run simultaneously
 # Use the realm_env Python (which has PyYAML) to parse config.
 # The local yaml/ directory shadows the PyYAML package for system python3,
 # causing "module 'yaml' has no attribute 'safe_load'" errors.
-_REALM_PYTHON="/home/ji.cheng4-umw/miniforge3/envs/realm_env/bin/python3.11"
+_REALM_PYTHON="${REALM_CONFIG_PYTHON:-/home/ji.cheng4-umw/miniforge3/envs/realm_env/bin/python3.11}"
 
-PYTHON_BIN=$($_REALM_PYTHON -c "
+PYTHON_BIN=$("$_REALM_PYTHON" -c "
 import yaml
 with open('$CONFIGFILE') as f:
     cfg = yaml.safe_load(f)
 print(cfg.get('python_bin', 'python3.11'))
 " 2>/dev/null || echo "python3.11")
 
-SNAKEMAKE=$($_REALM_PYTHON -c "
+SNAKEMAKE=$("$_REALM_PYTHON" -c "
 import yaml
 with open('$CONFIGFILE') as f:
     cfg = yaml.safe_load(f)
 print(cfg.get('snakemake_bin', 'snakemake'))
 " 2>/dev/null || echo "snakemake")
 
-OUTPUT_DIR=$($_REALM_PYTHON -c "
+OUTPUT_DIR=$("$_REALM_PYTHON" -c "
 import yaml
 with open('$CONFIGFILE') as f:
     cfg = yaml.safe_load(f)
@@ -58,7 +58,7 @@ mkdir -p "$OUTPUT_DIR"
 # ── Discover total batch count ───────────────────────────────────────────
 # Use subshells with || true to prevent set -eo pipefail from killing the
 # script when the directory doesn't exist yet.
-TOTAL_BATCHES=$( (find "$OUTPUT_DIR/batches" -name "batch_*.txt" 2>/dev/null || true) | wc -l)
+TOTAL_BATCHES=$( (find -H "$OUTPUT_DIR/batches" -name "batch_*.txt" 2>/dev/null || true) | wc -l)
 if [ "$TOTAL_BATCHES" -eq 0 ]; then
     TOTAL_BATCHES=$( (find "$OUTPUT_DIR/tmp" -maxdepth 2 -name "extract_params.done" 2>/dev/null || true) | wc -l)
 fi
@@ -96,9 +96,19 @@ WATCHDOG_LOG="$OUTPUT_DIR/.zombie_watchdog.log"
 # idle for a long time while their arrays are queued/running, so be tolerant:
 # default = 1 hour of no output before bkill. Override via env var.
 WATCHDOG_MIN_RUN_SEC="${WATCHDOG_MIN_RUN_SEC:-3600}"
+# Controller rules that are NEVER zombie-killed, no matter how idle they
+# look. These rules are coordinators: they bsub child jobs/arrays and then
+# poll bjobs at ~0.02 CPU / <100 MB for as long as those jobs run (often
+# >1 h), which makes the idle heuristic below fire on perfectly healthy jobs
+# and abort whole slices. Space-separated rule names, matched against the LSF
+# job name "smk.<rule>.<jobid>". Override via env var; set it empty
+# (WATCHDOG_SKIP_RULES="") to kill idle jobs of every rule again.
+#   rosetta_discovery_round{1,2} — Rosetta slice controllers (steps 2 and 6)
+#   score_round{1,2}_slice       — scoring slice controllers (steps 3 and 7)
+WATCHDOG_SKIP_RULES="${WATCHDOG_SKIP_RULES:-rosetta_discovery_round1 rosetta_discovery_round2 score_round1_slice score_round2_slice}"
 
 zombie_watchdog() {
-    echo "[watchdog] Started (PID $$, interval=${WATCHDOG_INTERVAL}s)" >> "$WATCHDOG_LOG"
+    echo "[watchdog] Started (PID $$, interval=${WATCHDOG_INTERVAL}s, min_run=${WATCHDOG_MIN_RUN_SEC}s, skip_rules='${WATCHDOG_SKIP_RULES}')" >> "$WATCHDOG_LOG"
     while true; do
         killed=0
         # Use bjobs -o for clean, machine-parseable output:
@@ -120,6 +130,18 @@ zombie_watchdog() {
             # Only check RUNning snakemake jobs (job name contains "smk")
             [ "$stat" != "RUN" ] && continue
             [[ "$jobname" != *smk* ]] && continue
+
+            # ── Controller exemption ─────────────────────────────────
+            # The Rosetta round controllers submit array jobs and poll
+            # them, so they legitimately look idle for hours. Never apply
+            # the zombie heuristic to them: killing one aborts its batch.
+            skip_rule=0
+            for _rule in $WATCHDOG_SKIP_RULES; do
+                case "$jobname" in
+                    *".${_rule}."*) skip_rule=1; break ;;
+                esac
+            done
+            [ "$skip_rule" -eq 1 ] && continue
 
             # ── Parse runtime (seconds) ──────────────────────────────
             # run_val is the numeric part, e.g. "6015"
@@ -174,8 +196,10 @@ stop_watchdog() {
 }
 
 # Start the watchdog and ensure it's cleaned up on exit
-start_watchdog
-trap 'stop_watchdog' EXIT
+if [ "${REALM_ENABLE_WATCHDOG:-1}" = 1 ]; then
+    start_watchdog
+    trap 'stop_watchdog' EXIT
+fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Helper: run a sliced step (iterates over batch slices)
@@ -243,7 +267,7 @@ run_sliced_step() {
         echo "--- Slice $((slice+1))/$total_slices (batches $start–$((end-1))) [$step_name] launched ---"
 
         (
-            $SNAKEMAKE \
+            "$SNAKEMAKE" \
                 -s "$WORKFLOW_DIR/$workflow_file" \
                 --configfile "$CONFIGFILE" \
                 --profile "$PROFILE" \
@@ -309,7 +333,7 @@ run_step() {
     echo "╚══════════════════════════════════════════════════════════════╝"
     echo ""
 
-    $SNAKEMAKE \
+    "$SNAKEMAKE" \
         -s "$WORKFLOW_DIR/$workflow_file" \
         --configfile "$CONFIGFILE" \
         --profile "$PROFILE" \
@@ -338,7 +362,7 @@ run_step 1 "parse_and_extract" \
     "--resources load=1000"
 
 # Re-discover batch count now that step 1 has created batch files.
-TOTAL_BATCHES=$( (find "$OUTPUT_DIR/batches" -name "batch_*.txt" 2>/dev/null || true) | wc -l)
+TOTAL_BATCHES=$( (find -H "$OUTPUT_DIR/batches" -name "batch_*.txt" 2>/dev/null || true) | wc -l)
 if [ "$TOTAL_BATCHES" -eq 0 ]; then
     TOTAL_BATCHES=$( (find "$OUTPUT_DIR/tmp" -maxdepth 2 -name "extract_params.done" 2>/dev/null || true) | wc -l)
 fi
@@ -373,7 +397,7 @@ run_sliced_step 5 "generate_conformers" \
 run_sliced_step 6 "rosetta_round2" \
     "step6_rosetta2.smk" \
     "$STEP6_DONE" \
-    "--resources load=40"
+    "--resources load=190"
 
 run_sliced_step 7 "score_round2" \
     "step7_score2.smk" \

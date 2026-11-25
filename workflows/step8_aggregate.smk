@@ -6,13 +6,18 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 
 import os
+import glob
 
 configfile: "config.yaml"
 include: "shared_config.smk"
 
 # ── Discover batches from step 7 output ──────────────────────────────────
-BATCH_IDS, = glob_wildcards(os.path.join(TMP_ROOT, "batch_{batch_id}", "scores_round2.csv"))
-BATCH_IDS = sorted(BATCH_IDS, key=int)
+# Inspect only per-batch CSVs, without walking every conformer directory.
+BATCH_IDS = sorted(
+    [os.path.basename(os.path.dirname(path)).removeprefix("batch_")
+     for path in glob.glob(os.path.join(TMP_ROOT, "batch_*", "scores_round2.csv"))],
+    key=int,
+)
 
 TOP_LIGANDS_CSV = os.path.join(OUTPUT_DIR, "top_ligands.csv")
 CLEANUP_DONE    = os.path.join(OUTPUT_DIR, "cleanup.done")
@@ -37,6 +42,8 @@ rule aggregate_results:
         min_motif_ratio = MIN_MOTIF_RATIO,
         tmp_root        = TMP_ROOT,
         python_bin      = PYTHON_BIN,
+        batches_dir     = BATCHES_DIR,
+        aggregate_script = os.path.join(REALM_LOCATION, "utils", "aggregate_scores_round2.py"),
     resources:
         mem_mb=16000,
         cpus=1,
@@ -48,68 +55,12 @@ rule aggregate_results:
     shell:
         """
         set -e
-        {params.python_bin} -c "
-import heapq, csv, glob, os
-
-scores_files = glob.glob(os.path.join('{params.tmp_root}', 'batch_*', 'scores_round2.csv'))
-
-output_dir = os.path.dirname(os.path.dirname('{params.tmp_root}'))
-batches_dir = os.path.join(output_dir, 'batches')
-batch_ligands_global = set()
-ligand_chunk_info = {{}}
-for batch_dir in glob.glob(os.path.join('{params.tmp_root}', 'batch_*')):
-    batch_name = os.path.basename(batch_dir)
-    batch_id = int(batch_name.split('_')[-1])
-    batch_file = os.path.join(batches_dir, f'{{batch_id // 1000:04d}}', f'batch_{{batch_id}}.txt')
-    if os.path.exists(batch_file):
-        with open(batch_file, 'r') as fh:
-            for line in fh:
-                parts = line.strip().split(',')
-                if len(parts) >= 4:
-                    batch_ligands_global.add(parts[0])
-                    ligand_chunk_info[parts[0]] = (parts[2], parts[3])
-
-def get_base_ligand_global(placement_name):
-    for lig in sorted(batch_ligands_global, key=len, reverse=True):
-        if lig in placement_name:
-            return lig
-    return '_'.join(placement_name.split('_')[:-1])
-
-seen = {{}}
-for sf in scores_files:
-    if not os.path.exists(sf):
-        continue
-    with open(sf, 'r') as fh:
-        reader = csv.DictReader(fh)
-        for row in reader:
-            lig = row['ligand']
-            score = float(row['score'])
-            mr = float(row['real_motif_ratio'])
-            if mr <= {params.min_motif_ratio}:
-                continue
-            base = get_base_ligand_global(lig)
-            chunk, subchunk = ligand_chunk_info.get(base, ('', ''))
-            if base not in seen or score > seen[base][0]:
-                seen[base] = (score, lig, mr, chunk, subchunk)
-
-heap = []
-for base, (score, lig, mr, chunk, subchunk) in seen.items():
-    entry = (-score, lig, score, mr, chunk, subchunk)
-    if len(heap) < {params.max_ligands}:
-        heapq.heappush(heap, entry)
-    elif score > -heap[0][0]:
-        heapq.heapreplace(heap, entry)
-
-sorted_results = sorted(heap, reverse=True)
-
-with open('{output}', 'w', newline='') as fh:
-    writer = csv.writer(fh)
-    writer.writerow(['rank', 'ligand_name', 'score', 'real_motif_ratio', 'chunk', 'subchunk'])
-    for rank, (neg_score, lig, score, mr, chunk, subchunk) in enumerate(sorted_results, 1):
-        writer.writerow([rank, lig, f'{{score:.6f}}', f'{{mr:.6f}}', chunk, subchunk])
-
-print(f'Wrote {{len(sorted_results)}} top ligands to {output}')
-" > {log} 2>&1
+        {params.python_bin:q} {params.aggregate_script:q} \
+            --tmp-root {params.tmp_root:q} \
+            --batches-dir {params.batches_dir:q} \
+            --output {output:q} \
+            --min-motif-ratio {params.min_motif_ratio} \
+            --max-ligands {params.max_ligands} > {log:q} 2>&1
         """
 
 

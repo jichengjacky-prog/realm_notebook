@@ -42,10 +42,12 @@ rule rosetta_discovery_round1:
         rep             = str(REP),
         ddg             = str(DDG),
         extra_params    = EXTRA_PARAMS,
+        priority_donors = PRIORITY_DONORS,
         tmp_root        = TMP_ROOT,
         rosetta_queue   = LSF_QUEUE_ROSETTA,
         default_queue   = LSF_QUEUE_DEFAULT,
         rosetta_walltime = LSF_WALLTIME_ROSETTA,
+        rosetta_mem_mb  = LSF_MEM_MB_ROSETTA,
         python_bin      = PYTHON_BIN,
         sif_rosetta     = SIF_ROSETTA,
     resources:
@@ -212,7 +214,8 @@ for residue in '{params.anchor_residues}'.split(','):
         '{params.atr}', '{params.rep}', '{params.ddg}',
         extra_args_file='{params.extra_params}' or None,
         work_dir=res_dir,
-        rosetta_sif=local_rosetta_sif
+        rosetta_sif=local_rosetta_sif,
+        priority_donors='{params.priority_donors}',
     )
     if not success:
         pdbs = glob.glob(os.path.join(res_dir, '*.pdb'))
@@ -246,8 +249,12 @@ PYEOF
             CHUNK_Q=""
             LOWEST_PENDING=""
             for Q in "${{QLIST[@]}}"; do
-                Q_JOB_IDS=$(bjobs -p -q "$Q" -o "jobid" -noheader 2>/dev/null)
-                Q_QUERY_STATUS=$?
+                # NOTE: `VAR=$(cmd)` is a simple command, so under `set -e` a
+                # failing bjobs aborted the whole controller immediately and the
+                # status check on the next line was dead code — a bare exit 1
+                # with no message.  Swallow the failure and branch on status.
+                Q_JOB_IDS=$(bjobs -p -q "$Q" -o "jobid" -noheader 2>/dev/null) \
+                    && Q_QUERY_STATUS=0 || Q_QUERY_STATUS=$?
                 if [ "$Q_QUERY_STATUS" -eq 0 ]; then
                     Q_PENDING=$(printf '%s\n' "$Q_JOB_IDS" | sed '/^[[:space:]]*$/d' | wc -l)
                     echo "Queue $Q: $Q_PENDING of my jobs pending"
@@ -270,9 +277,9 @@ PYEOF
             ARRAY_JOB_ID=$(bsub \
                 -W {params.rosetta_walltime} \
                 -q "$CHUNK_Q" \
-                -M 2000 \
+                -M {params.rosetta_mem_mb} \
                 -n 1 \
-                -R "{resources.lsf_host_select}span[hosts=1] rusage[mem=2000]" \
+                -R "{resources.lsf_host_select}span[hosts=1] rusage[mem={params.rosetta_mem_mb}]" \
                 -J "${{ARRAY_JOB_NAME}}[1-${{N}}]" \
                 -o "$BATCH_DIR/$ROUND/ros1_chunk_${{chunk}}_%I.out" \
                 -e "$BATCH_DIR/$ROUND/ros1_chunk_${{chunk}}_%I.err" \

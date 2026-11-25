@@ -4,11 +4,13 @@ input_pdb/*
 *.ipynb_checkpoints/
 __pycache__/
 motifs/*
-tmp/*
 license/*
-test/*
 .vscode/*
 .snakemake/*
 yaml/*
-
+extra_arg/
 .dsh/
+
+# Agentic code and smoke run
+tmp/
+tests/
