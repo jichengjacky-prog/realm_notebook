@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Score the Rosetta placements of ONE batch → <batch_dir>/scores_round<N>.csv.
+"""Score Rosetta batches → <batch_dir>/scores_round<N>.csv.
 
 This is the ARRAY ELEMENT used by the step 3 / step 7 slice controllers
 (workflows/step3_score1.smk, workflows/step7_score2.smk): one LSF job array per
-batch slice with one element per batch.  The scoring logic is unchanged from
-the code that used to be inlined in those Snakefiles; it only moved into this
-script so the whole slice can be submitted as a single `bsub` array without
-Snakemake shell-formatting pitfalls.
+batch slice with configurable sequential batches per element. Round 1 consumes the weighted score
+CSVs already published by Rosetta, reading each once without traversing
+parameter directories. Round 2 retains the placement-PDB scoring path.
+Both rounds skip zero-byte and header-only input score CSVs. Valid header-only
+batch outputs represent completed no-hit batches and are retained on resume.
 
 Invocation as an array element (batch chosen by LSF's 1-based index):
 
     python utils/score_round_batch.py --round 2 \
-        --batch-list <pending list file> [--offset K] \
+        --batch-list <pending list file> [--offset K] [--batches-per-task 10] \
         --tmp-root <output_dir/tmp> --batches-dir <output_dir/batches> \
         --realm <pipeline root> --weights-file <score_weights.json>
 
@@ -33,6 +34,7 @@ from __future__ import annotations
 import argparse
 import csv
 import glob
+from itertools import chain
 import os
 import shutil
 import socket
@@ -57,12 +59,68 @@ class _Tee:
             stream.flush()
 
 
-def _base_ligand(placement_name, batch_ligands):
-    """Longest batch ligand name contained in a placement name (or a fallback)."""
-    for lig in sorted(batch_ligands, key=len, reverse=True):
+def _base_ligand(placement_name, ordered_ligands):
+    """Match against batch names sorted by decreasing length once per batch."""
+    for lig in ordered_ligands:
         if lig in placement_name:
             return lig
     return "_".join(placement_name.split("_")[:-1])
+
+
+def _score_csv_rows(path, stats, required_fields=()):
+    """Open once and skip zero-byte, header-only, and blank-row score CSVs."""
+    with open(path, newline="") as handle:
+        stats["csv_files"] += 1
+        reader = csv.DictReader(handle)
+        fields = reader.fieldnames
+        if fields is None:
+            stats["empty_csv_files"] += 1
+            return
+        if not set(required_fields).issubset(fields):
+            raise ValueError(f"Invalid weighted score header: {path}")
+        first = next(reader, None)
+        if first is None:
+            stats["empty_csv_files"] += 1
+            return
+        yield from chain([first], reader)
+
+
+def read_round1_scores(round_dir, stats=None):
+    """Read canonical round1/<ligand>/<anchor>/weighted_scores.csv once.
+
+    Preserve CSV row order, last valid score per placement, and motif ratios
+    used by the previous CSV fallback. These CSVs already contain the weighted
+    totals (including contact bonuses); do not apply weights or filters again.
+    Skip zero-byte and header-only files after checking their contents. A size
+    cutoff alone cannot distinguish a short valid CSV from an empty one.
+    Missing files and malformed nonempty headers remain errors.
+    """
+    scores, motif_ratios = {}, {}
+    if stats is None:
+        stats = {}
+    stats.update(csv_files=0, empty_csv_files=0)
+    with os.scandir(round_dir) as ligands:
+        for ligand in ligands:
+            if not ligand.is_dir() or ligand.name.startswith("."):
+                continue
+            with os.scandir(ligand.path) as children:
+                for anchor in children:
+                    if not anchor.name.isdecimal() or not anchor.is_dir():
+                        continue
+                    path = os.path.join(anchor.path, "weighted_scores.csv")
+                    for row in _score_csv_rows(path, stats, ("file", "total")):
+                        name = os.path.basename(row.get("file", "")).replace(".pdb", "")
+                        if not name:
+                            continue
+                        try:
+                            scores[name] = float(row.get("total", "0"))
+                        except (TypeError, ValueError):
+                            pass
+                        try:
+                            motif_ratios[name] = float(row.get("real_motif_ratio", 0))
+                        except (TypeError, ValueError):
+                            pass
+    return scores, motif_ratios
 
 
 def _cleanup_round2(batch_dir):
@@ -142,9 +200,6 @@ def score_batch(batch_id, round_num, args):
               f"array_index={os.environ.get('LSB_JOBINDEX', '-')} "
               f"batch={batch_id} round={round_num}")
 
-        sys.path.insert(0, os.path.join(args.realm, "function", "discovery"))
-        from utils import score_placements
-
         batch_file = os.path.join(args.batches_dir, f"{batch_id // 1000:04d}",
                                   f"batch_{batch_id}.txt")
         batch_ligands = set()
@@ -154,13 +209,18 @@ def score_batch(batch_id, round_num, args):
                 if len(parts) >= 1 and parts[0]:
                     batch_ligands.add(parts[0])
 
-        scores = score_placements(round_dir, weights_file=args.weights_file)
-
-        motif_ratios = {}
-        for csv_path in glob.glob(os.path.join(round_dir, "*", "*", "weighted_scores.csv")):
-            with open(csv_path, "r") as fh:
-                reader = csv.DictReader(fh)
-                for row in reader:
+        io_stats = {"csv_files": 0, "empty_csv_files": 0}
+        if round_num == 1:
+            scores, motif_ratios = read_round1_scores(round_dir, io_stats)
+        else:
+            # Keep round-2 PDB scoring and custom score weights unchanged.
+            # Round 1 does not need the discovery module or its CDPKit imports.
+            sys.path.insert(0, os.path.join(args.realm, "function", "discovery"))
+            from utils import score_placements
+            scores = score_placements(round_dir, weights_file=args.weights_file)
+            motif_ratios = {}
+            for csv_path in glob.glob(os.path.join(round_dir, "*", "*", "weighted_scores.csv")):
+                for row in _score_csv_rows(csv_path, io_stats):
                     pdb_name = os.path.basename(row.get("file", ""))
                     lig_name = pdb_name.replace(".pdb", "")
                     if lig_name:
@@ -168,10 +228,13 @@ def score_batch(batch_id, round_num, args):
                             motif_ratios[lig_name] = float(row.get("real_motif_ratio", 0))
                         except ValueError:
                             pass
+        print(f"batch {batch_id}: skipped {io_stats['empty_csv_files']} empty score CSVs "
+              f"out of {io_stats['csv_files']} checked")
 
         best = {}
+        ordered_ligands = sorted(batch_ligands, key=len, reverse=True)
         for lig, sc in scores.items():
-            base = _base_ligand(lig, batch_ligands)
+            base = _base_ligand(lig, ordered_ligands)
             if base not in best or sc > best[base][0]:
                 best[base] = (sc, lig, motif_ratios.get(lig, 0.0))
 
@@ -209,10 +272,10 @@ def score_batch(batch_id, round_num, args):
         log.close()
 
 
-def _resolve_batch_id(args):
-    """Batch id from --batch-id, or from the pending list + LSF array index."""
+def _resolve_batch_ids(args):
+    """Nonoverlapping batch group from the pending list and LSF array index."""
     if args.batch_id is not None:
-        return int(args.batch_id)
+        return [int(args.batch_id)]
 
     # LSF array indexes are 1-based.  Never fall back to a default here: a
     # missing/zero index would silently pick the wrong line (rows[-1] is the
@@ -230,10 +293,8 @@ def _resolve_batch_id(args):
 
     with open(args.batch_list, "r") as fh:
         rows = [line.strip() for line in fh if line.strip()]
-    pos = args.offset + index
-    if pos >= len(rows):
-        return None
-    return int(rows[pos])
+    pos = args.offset + index * args.batches_per_task
+    return [int(row) for row in rows[pos:pos + args.batches_per_task]]
 
 
 def main(argv=None):
@@ -243,6 +304,8 @@ def main(argv=None):
     parser.add_argument("--batch-list", help="file with one batch id per line (array mode)")
     parser.add_argument("--offset", type=int, default=0,
                         help="index of the first list line covered by this array")
+    parser.add_argument("--batches-per-task", type=int, default=1,
+                        help="sequential batches per array element (default: 1 for legacy arrays)")
     parser.add_argument("--tmp-root", required=True)
     parser.add_argument("--batches-dir", required=True)
     parser.add_argument("--realm", required=True)
@@ -255,13 +318,22 @@ def main(argv=None):
 
     if args.batch_id is None and not args.batch_list:
         parser.error("either --batch-id or --batch-list is required")
+    if args.offset < 0 or args.batches_per_task < 1:
+        parser.error("--offset must be nonnegative and --batches-per-task must be positive")
 
-    batch_id = _resolve_batch_id(args)
-    if batch_id is None:
+    batch_ids = _resolve_batch_ids(args)
+    if not batch_ids:
         print(f"array element {os.environ.get('LSB_JOBINDEX', '?')} is past the end of "
               f"{args.batch_list} — nothing to do")
         return 0
-    return score_batch(batch_id, args.round_num, args)
+    failures = 0
+    for batch_id in batch_ids:
+        # Finish independent batches even if one fails; a retry's pending list
+        # contains only those without a completed CSV.
+        failures += score_batch(batch_id, args.round_num, args) != 0
+    if len(batch_ids) > 1:
+        print(f"array task: {len(batch_ids) - failures}/{len(batch_ids)} batches succeeded")
+    return int(failures > 0)
 
 
 if __name__ == "__main__":

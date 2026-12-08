@@ -1,5 +1,5 @@
 # ═══════════════════════════════════════════════════════════════════════════════
-# STEP 2: Rosetta discovery round 1 — per-ligand LSF jobs via bsub
+# STEP 2: Rosetta discovery round 1 — LSF worker arrays
 #
 # Run:  snakemake -s workflows/step2_rosetta1.smk \
 #           --configfile yaml/config_state3.yaml --profile profile/lsf \
@@ -26,8 +26,7 @@ rule all:
 
 
 rule rosetta_discovery_round1:
-    """Run Rosetta ligand discovery search for one batch.
-    Submits one LSF job per ligand internally via bsub, then waits for all."""
+    """Run Rosetta ligand discovery search for one batch and wait for its arrays."""
     input:
         params_done      = os.path.join(TMP_ROOT, "batch_{batch_id}", "extract_params.done"),
         test_params_done = os.path.join(TMP_ROOT, "batch_{batch_id}", ".round1_ready"),
@@ -50,6 +49,12 @@ rule rosetta_discovery_round1:
         rosetta_mem_mb  = LSF_MEM_MB_ROSETTA,
         python_bin      = PYTHON_BIN,
         sif_rosetta     = SIF_ROSETTA,
+        batches_dir     = BATCHES_DIR,
+        round_num       = 1,
+        conformers_per_job = ROSETTA_CONFORMERS_PER_JOB,
+        rosetta_array_size = ROSETTA_ARRAY_SIZE,
+        conformer_job_script = ROSETTA_CONFORMER_JOB_SCRIPT,
+        conformer_job_limit = 5000,
     resources:
         load=10,         
         mem_mb=500,       # controller only sleeps/polls; no heavy compute
@@ -64,7 +69,7 @@ rule rosetta_discovery_round1:
     log:
         os.path.join(TMP_ROOT, "batch_{batch_id}", "rosetta_round1.log"),
     shell:
-        """
+        ROSETTA_CONFORMER_JOB_SHELL + """
         # NOTE: set +e (not set -e) because some per-ligand Rosetta jobs
         # may exit non-zero (no placements found) which is normal.
         # Explicit error checks are used where needed.

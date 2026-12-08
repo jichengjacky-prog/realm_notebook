@@ -1,0 +1,48 @@
+##############################################################################################################
+#
+# Rosetta crash log. Please submit the contents of this file to http://crash.rosettacommons.org/
+# or use the script Rosetta/main/source/scripts/python/public/report_crashes.py
+#
+
+[START_CRASH_REPORT]
+[ROSETTA_VERSION]: 0.0.dev0
+[COMMIT_DATE]: 2026-09-04T13:09:59
+[APPLICATION]: UNKNOWN APPLICATION
+[MODE]: Release
+[EXTRAS]: default
+[OS]: GNU/Linux
+[COMPILER]: GCC version "8.5.0 20210514 (Red Hat 8.5.0-28)"
+[STDLIB]: libstdc++ version 20210514
+[START_OPTIONS]
+NO OPTIONS SPECIFIED
+
+[END_OPTIONS]
+
+[START_BACKTRACE]: RAW_LIBC
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libutility.so(backtrace_string[abi:cxx11](int)+0x44) [0x151935fcc174]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libutility.so(utility::excn::Exception::Exception(char const*, int, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)+0xe4) [0x151935ffbe64]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libutility.so(utility::options::OptionCollection::find_key_cl(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, bool)+0x875) [0x1519360e14d5]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libutility.so(utility::options::OptionCollection::load_option_cl(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::list<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)+0x110) [0x1519360e1ab0]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libutility.so(utility::options::OptionCollection::load(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::list<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >&, bool)+0x142) [0x1519360e51f2]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libutility.so(utility::options::OptionCollection::load(int, char* const*, bool)+0x180) [0x1519360e5be0]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libcore.6.so(core::init::init_options(int, char**)+0x1f) [0x15193c81a70f]
+/rosetta/source/build/src/release/linux/4.18/64/x86/gcc/9.5/default/libcore.6.so(core::init::init(int, char**)+0x27) [0x15193c81e447]
+/rosetta/source/bin/rosetta_scripts.linuxgccrelease() [0x403fcc]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0xe7) [0x151932b2bc87]
+/rosetta/source/bin/rosetta_scripts.linuxgccrelease() [0x40462e]
+
+[END_BACKTRACE]
+
+[FILE]: src/utility/options/OptionCollection.cc
+[LINE]: 1434
+[START_MESSAGE]
+Unique best command line context option match not found for -peptide_chain.
+Possible matches include:
+	 -DisulfideInsertion:peptide_chain
+	 -flexPepDocking:peptide_chain
+Either specify namespace from command line; or in code, use add_relevant() to register option.
+
+
+[END_MESSAGE]
+[END_CRASH_REPORT]
+

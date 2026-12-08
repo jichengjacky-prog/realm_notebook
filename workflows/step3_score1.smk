@@ -3,15 +3,17 @@
 #
 # Shape (same as step 7): one CONTROLLER job per batch slice.  The controller
 # bundles the slice's unscored batches into an LSF job ARRAY
-# (`bsub -J smk_score1_s<start>[1-N]`, ONE ELEMENT == ONE BATCH), waits for it,
+# (`bsub -J 'smk_score1_s<start>_o0[1-N]%6'` by default; configurable batches per element), waits for it,
 # then verifies that every pending batch produced a scores CSV.  Batches whose
 # scores_round1.csv already exists are never resubmitted, so a rerun after a
 # partial failure redoes only the missing ones.
 #
-# The per-batch work lives in utils/score_round_batch.py and is invoked once per
+# The per-batch work lives in utils/score_round_batch.py and scores sequential batch groups per
 # array element.  Per-batch logs are still written to batch_<id>/score_round1.log
 # by that script; LSF's own per-element stdout and stderr land in
 # <tmp_root>/.score_round1_slice_<start>_arraylogs/.
+# The shared scorer skips zero-byte and header-only input score CSVs. Valid
+# header-only batch results are completed no-hit batches and remain preserved.
 #
 # round1/ payloads are intentionally NOT deleted here: nothing may remove them
 # before step 4.  Cleanup happens in step4_filter.smk once
@@ -35,6 +37,11 @@ SLICE_TAG = str(BATCH_START) if BATCH_START >= 0 else "all"
 
 # ── Step sentinel ────────────────────────────────────────────────────────
 STEP3_DONE = os.path.join(OUTPUT_DIR, ".step3_score1.done")
+if BATCH_START >= 0 and BATCH_END > BATCH_START:
+    # Only run_pipeline.sh may mark the whole step complete after all slices.
+    STEP3_DONE = os.path.join(
+        OUTPUT_DIR, f".step3_score_round1_slice_{BATCH_START}_{BATCH_END}.done"
+    )
 
 
 # ── Rules ─────────────────────────────────────────────────────────────────
@@ -50,8 +57,10 @@ if READY_IDS:
             expand(os.path.join(TMP_ROOT, "batch_{batch_id}", UPSTREAM_FLAG),
                    batch_id=READY_IDS),
         output:
-            expand(os.path.join(TMP_ROOT, "batch_{batch_id}", "scores_round1.csv"),
-                   batch_id=READY_IDS),
+            # Preserve finished batches before the controller builds its pending
+            # list; otherwise Snakemake deletes every output in a partial slice.
+            update(expand(os.path.join(TMP_ROOT, "batch_{batch_id}", "scores_round1.csv"),
+                          batch_id=READY_IDS)),
         resources:
             # One controller per slice; concurrency between slices is bounded by
             # run_pipeline.sh's MAX_CONCURRENT_SLICES and by --resources load.
@@ -73,6 +82,8 @@ if READY_IDS:
             ready_ids      = " ".join(READY_IDS),
             slice_tag      = SLICE_TAG,
             array_max      = SCORE_ARRAY_MAX,
+            batches_per_task = SCORE_BATCHES_PER_TASK,
+            array_concurrency = SCORE_ARRAY_CONCURRENCY,
             max_total_jobs = MAX_TOTAL_JOBS,
             child_queue    = LSF_QUEUE_BOTH,
             child_walltime = LSF_WALLTIME_DEFAULT,

@@ -60,8 +60,7 @@ rule all:
 
 
 rule rosetta_discovery_round2:
-    """Run Rosetta discovery with CDPKit-generated conformers.
-    One bsub job per ligand under round2/."""
+    """Run Rosetta discovery with CDPKit-generated conformers and wait for its arrays."""
     input:
         confs_done       = os.path.join(TMP_ROOT, "batch_{batch_id}", "conformers_generated.done"),
         test_params_done = os.path.join(TMP_ROOT, "batch_{batch_id}", ".round2_ready"),
@@ -86,6 +85,11 @@ rule rosetta_discovery_round2:
         sif_rosetta     = SIF_ROSETTA,
         rosetta_mem_mb  = LSF_MEM_MB_ROSETTA,
         batches_dir     = BATCHES_DIR,
+        round_num       = 2,
+        conformers_per_job = ROSETTA_CONFORMERS_PER_JOB,
+        rosetta_array_size = ROSETTA_ARRAY_SIZE,
+        conformer_job_script = ROSETTA_CONFORMER_JOB_SCRIPT,
+        conformer_job_limit = MAX_TOTAL_JOBS,
     resources:
         load=10,
         mem_mb=500,
@@ -98,7 +102,7 @@ rule rosetta_discovery_round2:
     log:
         os.path.join(TMP_ROOT, "batch_{batch_id}", "rosetta_round2.log"),
     shell:
-        """
+        ROSETTA_CONFORMER_JOB_SHELL + """
         # NOTE: set +e (not set -e) because some per-ligand Rosetta jobs
         # may exit non-zero (no placements found) which is normal.
         # Explicit error checks are used where needed.

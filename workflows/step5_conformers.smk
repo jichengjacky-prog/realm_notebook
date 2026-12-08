@@ -33,7 +33,8 @@ rule generate_conformers:
         done_flag        = os.path.join(TMP_ROOT, "batch_{batch_id}", "conformers_generated.done"),
         test_params_done = os.path.join(TMP_ROOT, "batch_{batch_id}", ".round2_ready"),
     resources:
-        load=1,
+        # Long-only runs can raise the cost to leave queue slots for children.
+        load=int(config.get("lsf_conformer_controller_load", 1)),
         mem_mb=2000,
         cpus=1,
         # This rule is a slice controller: it submits one child bsub job per

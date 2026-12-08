@@ -3,7 +3,7 @@
 #
 # Shape (same as step 3): one CONTROLLER job per batch slice.  The controller
 # bundles the slice's unscored batches into an LSF job ARRAY
-# (`bsub -J smk_score2_s<start>[1-N]`, ONE ELEMENT == ONE BATCH), waits for it,
+# (`bsub -J 'smk_score2_s<start>_o0[1-N]%6'` by default; configurable batches per element), waits for it,
 # then verifies that every pending batch produced a scores CSV.  Batches whose
 # scores_round2.csv already exists are never resubmitted, so a rerun after a
 # partial failure redoes only the missing ones.
@@ -15,6 +15,8 @@
 # Per-batch logs are still written to batch_<id>/score_round2.log by that
 # script; LSF's own per-element stdout and stderr land in
 # <tmp_root>/.score_round2_slice_<start>_arraylogs/.
+# The shared scorer skips zero-byte and header-only input score CSVs. Valid
+# header-only batch results are completed no-hit batches and remain preserved.
 #
 # The controller submits its elements outside Snakemake's accounting, so it
 # admits each array only while this user's total live job count stays under
@@ -64,8 +66,9 @@ if READY_IDS:
             expand(os.path.join(TMP_ROOT, "batch_{batch_id}", UPSTREAM_FLAG),
                    batch_id=READY_IDS),
         output:
-            expand(os.path.join(TMP_ROOT, "batch_{batch_id}", "scores_round2.csv"),
-                   batch_id=READY_IDS),
+            # Keep completed batches available to the controller's resume check.
+            update(expand(os.path.join(TMP_ROOT, "batch_{batch_id}", "scores_round2.csv"),
+                          batch_id=READY_IDS)),
         resources:
             # One controller per slice; concurrency between slices is bounded by
             # run_pipeline.sh's MAX_CONCURRENT_SLICES and by --resources load.
@@ -87,6 +90,8 @@ if READY_IDS:
             ready_ids      = " ".join(READY_IDS),
             slice_tag      = SLICE_TAG,
             array_max      = SCORE_ARRAY_MAX,
+            batches_per_task = SCORE_BATCHES_PER_TASK,
+            array_concurrency = SCORE_ARRAY_CONCURRENCY,
             max_total_jobs = MAX_TOTAL_JOBS,
             child_queue    = LSF_QUEUE_BOTH,
             child_walltime = LSF_WALLTIME_DEFAULT,

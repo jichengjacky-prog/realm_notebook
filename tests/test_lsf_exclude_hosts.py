@@ -113,6 +113,26 @@ class HostExclusionTests(unittest.TestCase):
             code, _ = parser.parse(LocalSourceFile(str(path)), workflow, {})
             ast.parse(code)
 
+    def test_submit_script_from_run_directory_with_symlinked_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'profile').symlink_to(ROOT / 'profile', target_is_directory=True)
+            stub = tmp / 'bsub'
+            shutil.copyfile(ROOT / 'tests/fixtures/bsub_stub.py', stub)
+            stub.chmod(0o755)
+            jobscript = tmp / 'ordinary.sh'
+            jobscript.write_text('#!/bin/bash\necho symlink regression test\n')
+            record = tmp / 'record.json'
+            env = dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ['PATH'],
+                       BSUB_TEST_RECORD=str(record))
+            result = subprocess.run(
+                ['bash', 'profile/lsf/submit.sh', '-q', 'long', str(jobscript)],
+                cwd=tmp, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), '123456')
+            saved = json.loads(record.read_text())
+            self.assertEqual(saved['argv'], ['-u', '', '-q', 'long'])
+            self.assertEqual(saved['stdin'], jobscript.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -36,6 +36,12 @@ ddg:             -9.0    # ddg cutoff
 # Applies to new submissions after restarting/reloading controllers, not jobs
 # already queued or running. Leave empty to disable host exclusion.
 lsf_exclude_hosts: []
+# A 500-batch scoring slice uses 50 tasks, each processing 10 batches in sequence.
+# Twelve pipeline slices therefore run at most 72 scoring workers at once.
+score_array_concurrency: 6
+score_batches_per_task: 10
+# Step 4 reads raw score CSVs with this many concurrent I/O workers.
+filter_workers: 24
 extra_params:    "extra_arg/sample_extra_arg"      # path to extra Rosetta args file
 # weights_file:    ""       # custom score weights CSV (default: score_weights.json)
 # tmp_root:         ""      # temp directory (default: output_dir/tmp)

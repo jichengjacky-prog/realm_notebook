@@ -63,6 +63,24 @@ LSF_QUEUE_DEFAULT    = config.get("lsf_queue_default",    "short")
 LSF_WALLTIME_ROSETTA  = config.get("lsf_walltime_rosetta",  "8:00")
 LSF_WALLTIME_DEFAULT  = config.get("lsf_walltime_default",  "4:00")
 LSF_MEM_MB_ROSETTA    = int(config.get("lsf_mem_mb_rosetta", 2000))
+ROSETTA_CONFORMERS_PER_JOB = int(config.get("lsf_rosetta_conformers_per_job", 0))
+ROSETTA_ARRAY_SIZE = int(config.get("lsf_rosetta_array_size", 10))
+ROSETTA_CONFORMER_JOB_SCRIPT = os.path.join(REALM_LOCATION, "function", "discovery", "rosetta_conformer_jobs.py")
+ROSETTA_CONFORMER_JOB_SHELL = r"""
+        if [ {params.conformers_per_job} -gt 0 ]; then
+            exec {params.python_bin:q} {params.conformer_job_script:q} controller \
+                --done {output.done_flag:q} --batches {params.batches_dir:q} --round {params.round_num} \
+                --conformers-per-job {params.conformers_per_job} --array-size {params.rosetta_array_size} \
+                --job-limit {params.conformer_job_limit} --target {params.target_pdb:q} \
+                --anchors {params.anchor_residues:q} --motifs {params.motifs_file:q} \
+                --realm {params.discovery_root:q} --sif {params.sif_rosetta:q} \
+                --atr={params.atr:q} --rep={params.rep:q} --ddg={params.ddg:q} \
+                --extra={params.extra_params:q} --priority={params.priority_donors:q} \
+                --queues {params.rosetta_queue:q} --walltime {params.rosetta_walltime:q} \
+                --memory {params.rosetta_mem_mb} --host-select={resources.lsf_host_select:q} \
+                > {log:q} 2>&1
+        fi
+"""
 # Controller/monitor jobs (they submit the Rosetta arrays and then poll for
 # up to 48h) stay on the long queue with a long walltime.
 LSF_QUEUE_MONITOR    = config.get("lsf_queue_monitor",    "long")
@@ -128,7 +146,7 @@ def discover_batch_ids(pattern_subdir, pattern_file):
 # slice, 6000 per full run).  Scoring a batch is cheap, so submission overhead
 # dominated.  They now follow the same shape as the Rosetta steps: a single
 # slice controller submits ONE `bsub -J smk_scoreN_s<start>[1-N]` array (one
-# element == one batch) and waits for it.
+# element processes a sequential group of batches) and waits for it.
 #
 # The controller submits those elements outside Snakemake's accounting, so it
 # admits its own arrays only while this user's live job count stays under
@@ -139,6 +157,14 @@ SCORE_SCRIPT = (config.get("score_script")
 # one submission; an unsliced run (all batches in one DAG) is split into
 # several arrays submitted one after another.
 SCORE_ARRAY_MAX = int(config.get("score_array_max", 500))
+SCORE_BATCHES_PER_TASK = int(config.get("score_batches_per_task", 10))
+if SCORE_BATCHES_PER_TASK < 1:
+    raise ValueError("score_batches_per_task must be positive")
+# Bound simultaneous readers of the shared filesystem. With the pipeline's
+# twelve slices, the default permits at most 72 scoring workers per run.
+SCORE_ARRAY_CONCURRENCY = int(config.get("score_array_concurrency", min(6, SCORE_ARRAY_MAX)))
+if SCORE_ARRAY_MAX < 1 or not 1 <= SCORE_ARRAY_CONCURRENCY <= SCORE_ARRAY_MAX:
+    raise ValueError("Expected 1 <= score_array_concurrency <= score_array_max")
 # Give up (and fail the slice) if the arrays have not drained after this long.
 SCORE_MAX_WAIT_HOURS = int(config.get("score_max_wait_hours", 160))
 
@@ -148,7 +174,7 @@ SCORE_MAX_WAIT_HOURS = int(config.get("score_max_wait_hours", 160))
 # Snakefiles, because Snakemake formats this string before the shell sees it;
 # only `{params.*}` placeholders stay single.
 _SCORE_SLICE_SHELL = r"""
-        # ── Slice controller — ONE LSF job array, one element per batch ──
+        # ── Slice controller — ONE LSF job array, sequential batches per element ──
         # Snakemake submits this single job; the controller bsub's the
         # per-batch work itself as an LSF array and waits for it.  It is
         # idempotent: batches whose scores CSV already exists are never
@@ -158,19 +184,20 @@ _SCORE_SLICE_SHELL = r"""
 
         ROUND="__ROUND__"
         TMP_DIR="{params.tmp_root}"
-        LIST_FILE="$TMP_DIR/.score_round${{ROUND}}_slice_{params.slice_tag}.pending.txt"
+        # A fresh list belongs to this controller invocation for its lifetime.
+        # Never let a retry replace or append to a list used by older arrays.
+        LIST_FILE=$(mktemp "$TMP_DIR/.score_round${{ROUND}}_slice_{params.slice_tag}.XXXXXX.pending.txt")
         ELEM_LOG_DIR="$TMP_DIR/.score_round${{ROUND}}_slice_{params.slice_tag}_arraylogs"
         mkdir -p "$ELEM_LOG_DIR"
 
         # ── Pending list: batches of this slice without a scores CSV ──────
-        : > "$LIST_FILE"
         for BATCH_ID in {params.ready_ids}; do
             CSV="$TMP_DIR/batch_${{BATCH_ID}}/scores_round${{ROUND}}.csv"
             if [ -s "$CSV" ]; then
                 continue
             fi
-            echo "$BATCH_ID" >> "$LIST_FILE"
-        done
+            echo "$BATCH_ID"
+        done > "$LIST_FILE"
         N=$(wc -l < "$LIST_FILE")
         N=$((N))
         echo "[__STEP__] slice {params.slice_tag}: $N batch(es) still need scoring (round $ROUND)"
@@ -181,12 +208,20 @@ _SCORE_SLICE_SHELL = r"""
 
         # ── Submit the array(s) ──────────────────────────────────────────
         ARRAY_MAX={params.array_max}
+        BATCHES_PER_TASK={params.batches_per_task}
         ARRAY_JOB_IDS=()
         OFFSET=0
+        # Serialize admission checks and submissions across scoring slices in
+        # this run. Without a lock, all controllers can see the same free slots.
+        exec 9>"$TMP_DIR/.score_submission.lock"
         while [ "$OFFSET" -lt "$N" ]; do
-            TAKE=$(( N - OFFSET ))
+            TAKE=$(( (N - OFFSET + BATCHES_PER_TASK - 1) / BATCHES_PER_TASK ))
             if [ "$TAKE" -gt "$ARRAY_MAX" ]; then
                 TAKE=$ARRAY_MAX
+            fi
+            BATCH_TAKE=$(( TAKE * BATCHES_PER_TASK ))
+            if [ "$BATCH_TAKE" -gt "$(( N - OFFSET ))" ]; then
+                BATCH_TAKE=$(( N - OFFSET ))
             fi
 
             # Admission control: the master bounds CONTROLLERS via
@@ -194,10 +229,21 @@ _SCORE_SLICE_SHELL = r"""
             # controller creates.  `bjobs` with no arguments lists exactly
             # this user's live jobs, which is what the per-user limit counts.
             while true; do
-                MY_JOBS=$(bjobs -noheader 2>/dev/null | wc -l)
+                flock -x 9 || exit 1
+                JOB_STATUS=0
+                JOB_LIST=$(bjobs -noheader -o stat 2>&1) || JOB_STATUS=$?
+                if [ "$JOB_STATUS" -ne 0 ] && ! printf '%s\n' "$JOB_LIST" | grep -qiE '^No (unfinished |matching )?job found'; then
+                    flock -u 9
+                    echo "WARNING: bjobs failed during scoring admission: $JOB_LIST"
+                    sleep 60
+                    continue
+                fi
+                MY_JOBS=$(printf '%s\n' "$JOB_LIST" | awk '$1 ~ /^(PEND|RUN|WAIT|PSUSP|USUSP|SSUSP|UNKWN|ZOMBI)$/ {{ n++ }} END {{ print n+0 }}')
                 if [ $(( MY_JOBS + TAKE )) -le {params.max_total_jobs} ]; then
+                    # Hold the lock until bsub has registered this array.
                     break
                 fi
+                flock -u 9
                 echo "[$(date)] admission: $MY_JOBS live jobs + $TAKE new would exceed {params.max_total_jobs} — waiting 60s"
                 sleep 60
             done
@@ -208,32 +254,35 @@ _SCORE_SLICE_SHELL = r"""
             # The `[1-N]` suffix on the job name is what makes this an LSF job
             # ARRAY — without it bsub runs a single job and the elements never
             # exist (LSB_JOBINDEX would be unset).
+            BSUB_STATUS=0
             BSUB_OUT=$(bsub \
                 -q "{params.child_queue}" \
-                -J "${{JOB_NAME}}[1-${{TAKE}}]" \
-                -o "$ELEM_LOG_DIR/${{JOB_NAME}}_%I.out" \
-                -e "$ELEM_LOG_DIR/${{JOB_NAME}}_%I.err" \
+                -J "${{JOB_NAME}}[1-${{TAKE}}]%{params.array_concurrency}" \
+                -o "$ELEM_LOG_DIR/${{JOB_NAME}}_%J_%I.out" \
+                -e "$ELEM_LOG_DIR/${{JOB_NAME}}_%J_%I.err" \
                 -M {params.child_mem_mb} -W {params.child_walltime} -n 1 \
                 -R "{params.host_select}rusage[mem={params.child_mem_mb}]" \
                 "{params.python_bin}" "{params.score_script}" \
                     --round "$ROUND" \
                     --batch-list "$LIST_FILE" \
                     --offset "$OFFSET" \
+                    --batches-per-task "$BATCHES_PER_TASK" \
                     --tmp-root "$TMP_DIR" \
                     --batches-dir "{params.batches_dir}" \
                     --realm "{params.realm}" \
                     --weights-file "{params.weights_file}" \
-                2>&1)
+                2>&1) || BSUB_STATUS=$?
+            flock -u 9
             ARRAY_JOB_ID=$(printf '%s\n' "$BSUB_OUT" | sed -n 's/.*Job <\([0-9]*\)>.*/\1/p')
-            if [ -z "$ARRAY_JOB_ID" ]; then
+            if [ "$BSUB_STATUS" -ne 0 ] || [ -z "$ARRAY_JOB_ID" ]; then
                 echo "ERROR: bsub returned no array job id for $JOB_NAME ($TAKE elements): $BSUB_OUT"
                 exit 1
             fi
             ARRAY_JOB_IDS+=("$ARRAY_JOB_ID")
             FIRST_BATCH=$(sed -n "$(( OFFSET + 1 ))p" "$LIST_FILE")
-            LAST_BATCH=$(sed -n "$(( OFFSET + TAKE ))p" "$LIST_FILE")
-            echo "[__STEP__] submitted $JOB_NAME[1-$TAKE] ($ARRAY_JOB_ID): batches $FIRST_BATCH..$LAST_BATCH"
-            OFFSET=$(( OFFSET + TAKE ))
+            LAST_BATCH=$(sed -n "$(( OFFSET + BATCH_TAKE ))p" "$LIST_FILE")
+            echo "[__STEP__] submitted $JOB_NAME[1-$TAKE]%{params.array_concurrency} ($ARRAY_JOB_ID): $BATCH_TAKE batches, up to $BATCHES_PER_TASK per task, batches $FIRST_BATCH..$LAST_BATCH"
+            OFFSET=$(( OFFSET + BATCH_TAKE ))
         done
 
         # ── Wait for the arrays (same polling convention as step 2/5/6) ───
@@ -256,8 +305,12 @@ _SCORE_SLICE_SHELL = r"""
                 # An empty reply means no live element (all DONE/EXIT or aged
                 # out), which must not keep the controller waiting forever —
                 # hence the two-consecutive-clean-polls guard below.
-                ELEM_STATS=$(bjobs -o "stat" -noheader "$ARRAY_JID" 2>/dev/null | tr -d ' ')
-                if echo "$ELEM_STATS" | grep -qE 'RUN|PEND|WAIT|USUSP|PSUSP|SSUSP'; then
+                ELEM_STATUS=0
+                ELEM_STATS=$(bjobs -o "stat" -noheader "$ARRAY_JID" 2>&1) || ELEM_STATUS=$?
+                if [ "$ELEM_STATUS" -ne 0 ] && ! printf '%s\n' "$ELEM_STATS" | grep -qiE '^No (unfinished |matching )?job found'; then
+                    echo "WARNING: bjobs failed while checking array $ARRAY_JID: $ELEM_STATS"
+                    STILL_RUNNING=1
+                elif printf '%s\n' "$ELEM_STATS" | grep -qE 'RUN|PEND|WAIT|USUSP|PSUSP|SSUSP|UNKWN|ZOMBI'; then
                     STILL_RUNNING=1
                 fi
             done

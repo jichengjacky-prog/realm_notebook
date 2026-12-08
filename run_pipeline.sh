@@ -52,6 +52,21 @@ with open('$CONFIGFILE') as f:
 print(cfg.get('output_dir', 'output'))
 " 2>/dev/null || echo "output/UNKNOWN_CONFIG_DIR")
 
+# %6 limits each scoring array, not the combined readers from all slices.
+# Runs on busy shared storage can reduce scoring slices independently of docking.
+SCORE_MAX_CONCURRENT_SLICES=$("$_REALM_PYTHON" - "$CONFIGFILE" "$MAX_CONCURRENT_SLICES" <<'PY'
+import sys
+import yaml
+with open(sys.argv[1]) as handle:
+    config = yaml.safe_load(handle)
+maximum = int(sys.argv[2])
+value = config.get('score_max_concurrent_slices', maximum)
+if type(value) is not int or not 1 <= value <= maximum:
+    sys.exit(f'score_max_concurrent_slices must be an integer from 1 to {maximum}')
+print(value)
+PY
+)
+
 # ── Ensure output directory exists ──────────────────────────────────────
 mkdir -p "$OUTPUT_DIR"
 
@@ -210,6 +225,10 @@ run_sliced_step() {
     local workflow_file="$3"
     local sentinel="$4"
     local extra_args="${5:-}"
+    local max_slices="$MAX_CONCURRENT_SLICES"
+    if [ "$step_num" -eq 3 ] || [ "$step_num" -eq 7 ]; then
+        max_slices="$SCORE_MAX_CONCURRENT_SLICES"
+    fi
 
     if [ "$step_num" -lt "$START_STEP" ] || [ "$step_num" -gt "$END_STEP" ]; then
         echo "--- Skipping step $step_num ($step_name) — outside range ---"
@@ -224,13 +243,14 @@ run_sliced_step() {
     echo ""
     echo "╔══════════════════════════════════════════════════════════════╗"
     echo "║  STEP $step_num: $step_name (sliced, $BATCH_SLICE_SIZE batches/slice)"
+    echo "║  Maximum concurrent slices: $max_slices"
     echo "╚══════════════════════════════════════════════════════════════╝"
     echo ""
 
     local total_slices=$(( (TOTAL_BATCHES + BATCH_SLICE_SIZE - 1) / BATCH_SLICE_SIZE ))
     local pids=()
     local slice_sentinels=()
-    local running=0
+    local failed=0
 
     for ((slice=0; slice<total_slices; slice++)); do
         local start=$((slice * BATCH_SLICE_SIZE))
@@ -248,20 +268,13 @@ run_sliced_step() {
             continue
         fi
 
-        # ── Concurrency limiter: wait if we already have MAX_CONCURRENT_SLICES running ──
-        while [ "$running" -ge "$MAX_CONCURRENT_SLICES" ]; do
-            # Wait for any one child to finish, then reap it
-            wait -n "${pids[@]}" 2>/dev/null || true
-            running=$((running - 1))
-            # Remove completed PIDs from the tracking array so later
-            # "wait for all" doesn't trip over already-reaped children
-            local _new_pids=()
-            for _p in "${pids[@]}"; do
-                if kill -0 "$_p" 2>/dev/null; then
-                    _new_pids+=("$_p")
-                fi
-            done
-            pids=("${_new_pids[@]}")
+        # Wait for one tracked child and retain its status. Discarding reaped
+        # failures here could incorrectly mark an incomplete scoring step done.
+        while [ "${#pids[@]}" -ge "$max_slices" ]; do
+            if ! wait "${pids[0]}"; then
+                failed=1
+            fi
+            pids=("${pids[@]:1}")
         done
 
         echo "--- Slice $((slice+1))/$total_slices (batches $start–$((end-1))) [$step_name] launched ---"
@@ -286,11 +299,9 @@ run_sliced_step() {
             fi
         ) &
         pids+=($!)
-        running=$((running + 1))
     done
 
     # Wait for all remaining slices to finish
-    local failed=0
     for pid in "${pids[@]}"; do
         if ! wait "$pid"; then
             failed=1
