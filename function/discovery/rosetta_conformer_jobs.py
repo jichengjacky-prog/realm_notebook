@@ -81,8 +81,27 @@ def plan_tasks(args, root, state):
     anchors = [anchor.strip() for anchor in args.anchors.split(",") if anchor.strip()]
     mapped = best_anchors(root.parent, args.batches) if args.round == 2 else {}
     signature = [args.target, args.motifs, args.sif, args.extra, args.priority, args.atr, args.rep, args.ddg]
+    if getattr(args, 'contact_filter', ''):
+        signature.append(Path(args.contact_filter).read_text())
     tasks, groups = [], []
-    for params in sorted(root.glob("*/test_params")):
+    selected_file = getattr(args, 'selected_ligands', '')
+    if selected_file:
+        if args.round != 2:
+            raise ValueError('Selected ligand manifests are only supported for round 2')
+        with Path(selected_file).open(newline='') as handle:
+            rows = [row for row in csv.reader(handle) if row]
+        selected = [row[0] for row in rows]
+        if any(len(row) != 4 or Path(row[0]).name != row[0] or row[0] in ('.', '..') for row in rows):
+            raise ValueError(f'Invalid selected ligand manifest: {selected_file}')
+        if len(selected) != len(set(selected)):
+            raise ValueError(f'Duplicate selected ligands: {selected_file}')
+        parameter_dirs = [root/name/'test_params' for name in sorted(selected)]
+        for params in parameter_dirs:
+            if not params.is_dir() or not (params.parent/'.conformers_ok').is_file():
+                raise ValueError(f'Selected ligand lacks completed conformers: {params.parent}')
+    else:
+        parameter_dirs = sorted(root.glob("*/test_params"))
+    for params in parameter_dirs:
         ligand = params.parent.name
         residues = [mapped[ligand]] if ligand in mapped else anchors
         pending = [residue for residue in residues if not (params.parent / residue / "raw_scores.csv").is_file()]
@@ -143,7 +162,7 @@ def placement_name(value, shard):
     return f"{path.stem[:split]}_part{shard}{path.stem[split:]}{path.suffix}"
 
 
-def collect_scores(work, keep_pose, shard):
+def collect_scores(work, keep_pose, shard, contact_filter=None, params_dir=None):
     result = {}
     for name in SCORES:
         with (work / name).open(newline="") as handle:
@@ -151,6 +170,9 @@ def collect_scores(work, keep_pose, shard):
             if not reader.fieldnames or not {"file", "total"}.issubset(reader.fieldnames):
                 raise ValueError(f"Invalid Rosetta score file {work / name}")
             result[name] = [reader.fieldnames, list(reader)]
+    if contact_filter:
+        from placement_contact_filter import filter_scores
+        filter_scores(work, result, params_dir, contact_filter)
     weighted = result["weighted_scores.csv"][1]
     if keep_pose and weighted:
         best = max(weighted, key=lambda row: float(row["total"]))
@@ -213,7 +235,8 @@ def dock_task(task, config, sif, motifs):
                 work_dir=str(output), rosetta_sif=sif, priority_donors=config["priority"],
             ):
                 raise RuntimeError(f"Rosetta failed for {ligand.name} anchor {anchor}")
-            result = collect_scores(output, config["round"] == 2, shard)
+            result = collect_scores(output, config["round"] == 2, shard,
+                                    config.get('contact_filter'), params)
             if part:
                 results[anchor] = result
                 write_part(part, results)
@@ -341,6 +364,8 @@ def controller(args):
         print(f"Planned {len(jobs)} jobs with up to {args.conformers_per_job} conformers each", flush=True)
         if jobs:
             settings = {**vars(args), "root": str(root), "done": str(args.done), "batches": str(args.batches)}
+            settings['contact_filter'] = (json.loads(Path(args.contact_filter).read_text())
+                                          if getattr(args, 'contact_filter', '') else None)
             with tempfile.NamedTemporaryFile(dir=state, suffix=".jsonl", delete=False) as handle:
                 manifest = Path(handle.name)
                 arrays = write_manifest(handle, settings, jobs, args.array_size)
@@ -363,6 +388,8 @@ def main():
                  "queues", "walltime", "memory", "host-select"):
         submit.add_argument(f"--{name}", required=True)
     run = subparsers.add_parser("worker")
+    submit.add_argument('--contact-filter', default='')
+    submit.add_argument('--selected-ligands', default='')
     run.add_argument("manifest", type=Path)
     run.add_argument("offset", type=int)
     options = parser.parse_args()

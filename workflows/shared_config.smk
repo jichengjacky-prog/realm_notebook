@@ -29,6 +29,7 @@ TOP_HITS        = config.get("top_hits",        0)
 ATR             = config.get("atr",             -2.0)
 REP             = config.get("rep",             150.0)
 DDG             = config.get("ddg",             -9.0)
+ROUND2_DDG      = config.get("round2_ddg", DDG)
 MIN_MOTIF_RATIO = config.get("min_motif_ratio", 0.25)
 MAX_CONFS_PER_SUB = config.get("max_confs_per_sub", 10)
 
@@ -76,6 +77,8 @@ ROSETTA_CONFORMER_JOB_SHELL = r"""
                 --realm {params.discovery_root:q} --sif {params.sif_rosetta:q} \
                 --atr={params.atr:q} --rep={params.rep:q} --ddg={params.ddg:q} \
                 --extra={params.extra_params:q} --priority={params.priority_donors:q} \
+                --contact-filter={params.contact_filter:q} \
+                --selected-ligands={params.selected_ligands:q} \
                 --queues {params.rosetta_queue:q} --walltime {params.rosetta_walltime:q} \
                 --memory {params.rosetta_mem_mb} --host-select={resources.lsf_host_select:q} \
                 > {log:q} 2>&1

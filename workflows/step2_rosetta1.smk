@@ -42,6 +42,8 @@ rule rosetta_discovery_round1:
         ddg             = str(DDG),
         extra_params    = EXTRA_PARAMS,
         priority_donors = PRIORITY_DONORS,
+        contact_filter  = "",
+        selected_ligands = "",
         tmp_root        = TMP_ROOT,
         rosetta_queue   = LSF_QUEUE_ROSETTA,
         default_queue   = LSF_QUEUE_DEFAULT,

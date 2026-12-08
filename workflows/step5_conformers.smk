@@ -13,7 +13,9 @@ include: "shared_config.smk"
 # ── Discover batches from step 1 output (all batches, but only top-N ligands processed) ─
 BATCH_IDS = discover_batch_ids("batch_{batch_id}", "extract_params.done")
 
-TOP_LIST = os.path.join(OUTPUT_DIR, "top_ligands_round1.txt")
+TOP_LIST = config.get("round2_input_list") or os.path.join(OUTPUT_DIR, "top_ligands_round1.txt")
+BATCH_WORKER = bool(config.get("cdpkit_batch_worker", False))
+SELECTED_BATCHES = config.get("round2_input_manifest_dir", "")
 STEP5_DONE = os.path.join(OUTPUT_DIR, ".step5_conformers.done")
 
 
@@ -34,8 +36,8 @@ rule generate_conformers:
         test_params_done = os.path.join(TMP_ROOT, "batch_{batch_id}", ".round2_ready"),
     resources:
         # Long-only runs can raise the cost to leave queue slots for children.
-        load=int(config.get("lsf_conformer_controller_load", 1)),
-        mem_mb=2000,
+        load=int(config.get("cdpkit_batch_load", 1000)) if BATCH_WORKER else int(config.get("lsf_conformer_controller_load", 1)),
+        mem_mb=4000 if BATCH_WORKER else 2000,
         cpus=1,
         # This rule is a slice controller: it submits one child bsub job per
         # top ligand and then polls until they all finish.  It must therefore
@@ -43,13 +45,16 @@ rule generate_conformers:
         # the short queue: the short queue has a per-user limit of 512 jobs, and
         # controllers occupying it held every slot their own children needed, so
         # the children sat PEND forever and never produced a single .params.
-        queue=LSF_QUEUE_MONITOR,
+        queue=LSF_QUEUE_BOTH if BATCH_WORKER else LSF_QUEUE_MONITOR,
         lsf_host_select=LSF_HOST_SELECT,
         # The polling loop below is unbounded, so the walltime has to be
         # generous; this job only sleeps/polls and does no heavy compute
         # (step2's controller uses the same 168:00 convention).
-        walltime="168:00",
+        walltime=config.get("cdpkit_batch_walltime", "8:00") if BATCH_WORKER else "168:00",
     params:
+        batch_worker = BATCH_WORKER,
+        batch_worker_script = os.path.join(REALM_LOCATION, "function", "discovery", "generate_batch_conformers.py"),
+        selected_file = lambda wildcards: os.path.join(SELECTED_BATCHES, "batch_" + wildcards.batch_id + ".txt") if SELECTED_BATCHES else "",
         realm_location = REALM_LOCATION,
         enamine_path   = ENAMINE_PATH,
         num_conformers = NUM_CONFORMERS,
@@ -70,6 +75,14 @@ rule generate_conformers:
         set -e
         BATCH_DIR=$(dirname {output.done_flag})
         mkdir -p $BATCH_DIR
+        if [ "{params.batch_worker}" = "True" ]; then
+            exec {params.python_bin:q} -u {params.batch_worker_script:q} \
+                --batch-dir "$BATCH_DIR" --batch-file {input.batch_file:q} \
+                --top-list {input.top_list:q} --selected-file={params.selected_file:q} \
+                --realm {params.realm_location:q} --enamine {params.enamine_path:q} \
+                --num-conformers {params.num_conformers} --sif={params.sif_conformator:q} \
+                --ready {output.test_params_done:q} --done {output.done_flag:q} > {log:q} 2>&1
+        fi
         # NOTE: this used to be: rm -rf "$BATCH_DIR"/round1
         # It is deliberately removed: deleting ~4,500 files per batch on the
         # shared filesystem took tens of minutes (measured ~13 deletes/min),

@@ -210,6 +210,9 @@ def score_batch(batch_id, round_num, args):
                     batch_ligands.add(parts[0])
 
         io_stats = {"csv_files": 0, "empty_csv_files": 0}
+        details = {}
+        detail_columns = ['ddg', 'required_hbond_count', 'required_hbond_residue',
+                          'required_hbond_atom', 'required_hbond_geometry'] if round_num == 2 else []
         if round_num == 1:
             scores, motif_ratios = read_round1_scores(round_dir, io_stats)
         else:
@@ -224,6 +227,7 @@ def score_batch(batch_id, round_num, args):
                     pdb_name = os.path.basename(row.get("file", ""))
                     lig_name = pdb_name.replace(".pdb", "")
                     if lig_name:
+                        details[lig_name] = {key: row.get(key, '') for key in detail_columns}
                         try:
                             motif_ratios[lig_name] = float(row.get("real_motif_ratio", 0))
                         except ValueError:
@@ -243,9 +247,10 @@ def score_batch(batch_id, round_num, args):
         tmp_csv = out_csv + ".tmp"
         with open(tmp_csv, "w", newline="") as fh:
             writer = csv.writer(fh)
-            writer.writerow(["ligand", "score", "real_motif_ratio"])
+            writer.writerow(["ligand", "score", "real_motif_ratio"] + detail_columns)
             for base, (sc, lig, mr) in sorted(best.items(), key=lambda x: -x[1][0]):
-                writer.writerow([lig, f"{sc:.6f}", f"{mr:.6f}"])
+                writer.writerow([lig, f"{sc:.6f}", f"{mr:.6f}"] +
+                                [details.get(lig, {}).get(key, '') for key in detail_columns])
         os.replace(tmp_csv, out_csv)
 
         print(f"batch {batch_id}: scored {len(best)} unique ligands "

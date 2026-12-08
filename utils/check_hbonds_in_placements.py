@@ -161,7 +161,7 @@ def _parse_comment_line(line: str, meta: dict) -> None:
     ):
         meta["significant_motifs"] = _to_float(line.split(":")[-1])
     elif line.startswith("Placement motifs: Motifs made against significant residues:"):
-        residues = line.split(":", 1)[1]
+        residues = line.split(":", 2)[2]
         meta["significant_residues"] = [
             item.strip() for item in residues.split(",") if item.strip()
         ]

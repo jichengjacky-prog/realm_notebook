@@ -111,8 +111,8 @@ def scan_batch(batch_id, tmp_root, names, ordered_names, min_motif_ratio):
 
 def collect(tmp_root, batches_dir, output, max_ligands, min_motif_ratio,
             workers=24, report=None):
-    if workers < 1 or max_ligands < 1:
-        raise ValueError('workers and max_ligands must be positive')
+    if workers < 1 or max_ligands < 0:
+        raise ValueError('workers must be positive; max_ligands must be nonnegative (0 means all)')
     started = time.monotonic()
     files = batch_files(batches_dir)
     if not files:
@@ -148,7 +148,7 @@ def collect(tmp_root, batches_dir, output, max_ligands, min_motif_ratio,
                 print(f'Batches {finished}/{len(ids)}; unique qualifying ligands '
                       f'{len(seen)}; elapsed {(time.monotonic()-started)/60:.1f} min', flush=True)
     # Higher raw total remains better. Lexical ties are deterministic.
-    ranked = heapq.nsmallest(max_ligands, seen.items(), key=lambda item: (-item[1][0], item[0]))
+    ranked = heapq.nsmallest(max_ligands or len(seen), seen.items(), key=lambda item: (-item[1][0], item[0]))
     destination = Path(output)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = destination.with_name(destination.name + '.partial')

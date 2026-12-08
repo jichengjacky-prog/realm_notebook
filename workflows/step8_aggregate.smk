@@ -40,6 +40,7 @@ rule aggregate_results:
     params:
         max_ligands     = MAX_LIGANDS,
         min_motif_ratio = MIN_MOTIF_RATIO,
+        ddg_filter      = "--max-ddg=" + str(float(config["round2_ddg"])) if "round2_ddg" in config else "",
         tmp_root        = TMP_ROOT,
         python_bin      = PYTHON_BIN,
         batches_dir     = BATCHES_DIR,
@@ -60,6 +61,7 @@ rule aggregate_results:
             --batches-dir {params.batches_dir:q} \
             --output {output:q} \
             --min-motif-ratio {params.min_motif_ratio} \
+            {params.ddg_filter} \
             --max-ligands {params.max_ligands} > {log:q} 2>&1
         """
 

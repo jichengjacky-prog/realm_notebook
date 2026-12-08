@@ -41,6 +41,9 @@ import os
 configfile: "config.yaml"
 include: "shared_config.smk"
 
+if config.get("round2_contact_filter") and ROSETTA_CONFORMERS_PER_JOB <= 0:
+    raise ValueError("round2_contact_filter requires the conformer-array worker")
+
 # ── Discover batches from step 5 output ──────────────────────────────────
 BATCH_IDS = discover_batch_ids("batch_{batch_id}", "conformers_generated.done")
 
@@ -73,9 +76,11 @@ rule rosetta_discovery_round2:
         discovery_root  = REALM_LOCATION,
         atr             = str(ATR),
         rep             = str(REP),
-        ddg             = str(DDG),
+        ddg             = str(ROUND2_DDG),
         extra_params    = EXTRA_PARAMS,
         priority_donors = PRIORITY_DONORS,
+        contact_filter  = config.get("round2_contact_filter", ""),
+        selected_ligands = lambda wildcards: os.path.join(config["round2_input_manifest_dir"], "batch_" + wildcards.batch_id + ".txt") if config.get("round2_input_manifest_dir") else "",
         tmp_root        = TMP_ROOT,
         max_total_jobs  = MAX_TOTAL_JOBS,
         rosetta_queue   = LSF_QUEUE_ROSETTA,
