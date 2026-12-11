@@ -17,6 +17,8 @@
 # <tmp_root>/.score_round2_slice_<start>_arraylogs/.
 # The shared scorer skips zero-byte and header-only input score CSVs. Valid
 # header-only batch results are completed no-hit batches and remain preserved.
+# score_round2_source: published reads canonical weighted CSVs once, without
+# walking PDB or parameter trees or recomputing the published weighted totals.
 #
 # The controller submits its elements outside Snakemake's accounting, so it
 # admits each array only while this user's total live job count stays under

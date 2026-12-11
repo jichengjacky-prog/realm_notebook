@@ -26,7 +26,9 @@ rule all:
 
 
 rule rosetta_discovery_round1:
-    """Run Rosetta ligand discovery search for one batch and wait for its arrays."""
+    """Dock all anchors, then prune DDG-failing conformer parameters with the
+    shared worker. Positive-row seeds survive for round 2. Existing controllers
+    adopt cleanup when their next shared worker starts; queues are unchanged."""
     input:
         params_done      = os.path.join(TMP_ROOT, "batch_{batch_id}", "extract_params.done"),
         test_params_done = os.path.join(TMP_ROOT, "batch_{batch_id}", ".round1_ready"),

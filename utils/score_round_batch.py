@@ -5,7 +5,9 @@ This is the ARRAY ELEMENT used by the step 3 / step 7 slice controllers
 (workflows/step3_score1.smk, workflows/step7_score2.smk): one LSF job array per
 batch slice with configurable sequential batches per element. Round 1 consumes the weighted score
 CSVs already published by Rosetta, reading each once without traversing
-parameter directories. Round 2 retains the placement-PDB scoring path.
+parameter directories. Round 2 can use the same published-score path with
+--round2-score-source published, preserving the totals and contact evidence
+already produced by Rosetta. The legacy placement-PDB path remains the default.
 Both rounds skip zero-byte and header-only input score CSVs. Valid header-only
 batch outputs represent completed no-hit batches and are retained on resume.
 
@@ -36,10 +38,14 @@ import csv
 import glob
 from itertools import chain
 import os
+from pathlib import Path
 import shutil
 import socket
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compact_round1 import read_compact_rows
 
 
 class _Tee:
@@ -85,8 +91,8 @@ def _score_csv_rows(path, stats, required_fields=()):
         yield from chain([first], reader)
 
 
-def read_round1_scores(round_dir, stats=None):
-    """Read canonical round1/<ligand>/<anchor>/weighted_scores.csv once.
+def read_published_scores(round_dir, stats=None, details=None):
+    """Read canonical round<N>/<ligand>/<anchor>/weighted_scores.csv once.
 
     Preserve CSV row order, last valid score per placement, and motif ratios
     used by the previous CSV fallback. These CSVs already contain the weighted
@@ -114,6 +120,8 @@ def read_round1_scores(round_dir, stats=None):
                             continue
                         try:
                             scores[name] = float(row.get("total", "0"))
+                            if details is not None:
+                                details[name] = row
                         except (TypeError, ValueError):
                             pass
                         try:
@@ -121,6 +129,28 @@ def read_round1_scores(round_dir, stats=None):
                         except (TypeError, ValueError):
                             pass
     return scores, motif_ratios
+
+
+def read_round1_scores(round_dir, stats=None):
+    archived = read_compact_rows(round_dir, 'weighted')
+    if archived is not None:
+        scores, motif_ratios = {}, {}
+        if stats is not None:
+            stats.update(csv_files=1, empty_csv_files=int(not archived), compacted_batches=1)
+        for row in archived:
+            name = os.path.basename(row.get('file', '')).replace('.pdb', '')
+            if not name:
+                continue
+            try:
+                scores[name] = float(row.get('total', '0'))
+            except (TypeError, ValueError):
+                pass
+            try:
+                motif_ratios[name] = float(row.get('real_motif_ratio', 0))
+            except (TypeError, ValueError):
+                pass
+        return scores, motif_ratios
+    return read_published_scores(round_dir, stats)
 
 
 def _cleanup_round2(batch_dir):
@@ -215,6 +245,9 @@ def score_batch(batch_id, round_num, args):
                           'required_hbond_atom', 'required_hbond_geometry'] if round_num == 2 else []
         if round_num == 1:
             scores, motif_ratios = read_round1_scores(round_dir, io_stats)
+        elif getattr(args, 'round2_score_source', 'placements') == 'published':
+            print('Round 2: using published CSV totals; no PDB traversal or rescoring')
+            scores, motif_ratios = read_published_scores(round_dir, io_stats, details)
         else:
             # Keep round-2 PDB scoring and custom score weights unchanged.
             # Round 1 does not need the discovery module or its CDPKit imports.
@@ -315,6 +348,10 @@ def main(argv=None):
     parser.add_argument("--batches-dir", required=True)
     parser.add_argument("--realm", required=True)
     parser.add_argument("--weights-file", required=True)
+    parser.add_argument("--round2-score-source", choices=('placements', 'published'),
+                        default='placements',
+                        help="Round 2: published reads existing weighted totals once without PDB traversal; "
+                             "placements recomputes scores with --weights-file (legacy default)")
     parser.add_argument("--cleanup-round2", action="store_true",
                         help="round 2 only: delete heavy round2/ payloads after "
                              "scoring (keeps test_params and *.pdb). Default: keep "

@@ -67,8 +67,8 @@ rule aggregate_results:
 
 
 rule cleanup_intermediates:
-    """Remove heavy intermediate files while preserving .done, .csv, and _ready files.
-    Runs on LSF via bsub."""
+    """Record aggregation completion; step 4 owns verified round-1 cleanup.
+    Preserve round-2 scores, placements and conformer parameters."""
     input:
         top_ligands = TOP_LIGANDS_CSV,
     output:
@@ -106,6 +106,6 @@ print(f'Top ligand bases to preserve: {{len(top_ligand_bases)}}')
 
 with open('{output}', 'w') as fh:
     fh.write('done\\n')
-print('  All heavy intermediate files cleaned; top-hit conformer params preserved.')
+print('  Aggregation complete; round-2 results and conformer params retained. Round-1 cleanup belongs to step 4.')
 " > {log} 2>&1
         """

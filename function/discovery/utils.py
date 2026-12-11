@@ -13,6 +13,7 @@ import os
 import codecs
 from contextlib import closing
 import glob
+import json
 import locale
 import re
 import selectors
@@ -355,17 +356,20 @@ def generate_conformers_and_params_cdpkit(ligand_name, smiles, output_dir,
             return []
         print(f"  Generated {len(conformers)} conformers")
 
-        # ── Step B: Write each conformer to SDF, then convert to .params ──
-        params_files = []
+        # Write locally, then amortize container startup over the ligand.
+        sdf_paths = []
         for i, conf_mol in enumerate(conformers):
             conf_idx = i + 1
             sdf_path = os.path.join(work_dir, f"{ligand_name}_{conf_idx}.sdf")
             write_cdpkit_conformer_to_sdf(conf_mol, sdf_path)
-
-            pf = convert_conformer_to_params(
-                sdf_path, ligand_name, conf_idx, work_dir, realm_location,
-                conformator_sif=conformator_sif
-            )
+            sdf_paths.append(sdf_path)
+        converted = convert_conformers_to_params(
+            sdf_paths, ligand_name, work_dir, realm_location,
+            conformator_sif=conformator_sif)
+        if len(converted) != len(sdf_paths) or not all(converted):
+            raise RuntimeError(f'Incomplete parameter conversion: {sum(bool(p) for p in converted)}/{len(sdf_paths)}; ligand must be retried')
+        params_files = []
+        for conf_idx, pf in enumerate(converted, 1):
             if not pf:
                 print(f"WARNING: molfile_to_params failed for {ligand_name}_{conf_idx}")
                 continue
@@ -410,9 +414,17 @@ of ligand subdirs created.
 	round_dir = os.path.join(batch_dir, round_name)
 	archive_requests = {}
 	params_files = []
+	pruned = {}
+	if round_name == "round1":
+		from round2_parameter_cleanup import read_round1_journal, validate_pruned_parameters
+		pruned = read_round1_journal(batch_dir)
 
 	for ligand_name, conf_num, chunk, subchunk in ligands_list:
 		lig_dir = os.path.join(round_dir, ligand_name)
+		if ligand_name in pruned:
+			validate_pruned_parameters(lig_dir, receipt=pruned[ligand_name])
+			lig_dirs.append(lig_dir)
+			continue
 		tp_dir = os.path.join(lig_dir, "test_params")
 		os.makedirs(tp_dir, exist_ok=True)
 		params_name = f"{ligand_name}_{conf_num}.params"
@@ -961,6 +973,56 @@ def convert_conformer_to_params(sdf_path, ligand_name, conf_idx, output_dir,
         f"(tried {len(containers)} container(s); last={last_failure})"
     )
     return None
+
+
+def convert_conformers_to_params(sdf_paths, ligand_name, output_dir,
+                                 realm_location, conformator_sif=None):
+    """Convert a ligand's conformers in one container; retry only failed items.
+
+    Each conformer runs in an isolated child of the preloaded image converter.
+    A source-checked C++ shortest-path kernel is optional; chemistry, arguments,
+    and image fallback are retained. Logs and manifests stay in scratch.
+    """
+    output = os.path.abspath(output_dir)
+    helper = os.path.join(realm_location, 'function', 'discovery', 'convert_conformer_batch.py')
+    jobs = [{'name': f'{ligand_name}_{i}', 'sdf': os.path.abspath(path)}
+            for i, path in enumerate(sdf_paths, 1)]
+    if not jobs:
+        return []
+    successful = {}
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='conversion-', dir=output) as control:
+        manifest = os.path.join(control, 'jobs.json')
+        result_path = os.path.join(control, 'results.json')
+        for sif, inner_script in _molfile_params_containers(realm_location, conformator_sif):
+            pending = [job for job in jobs if job['name'] not in successful]
+            if not pending:
+                break
+            with open(manifest, 'w') as handle:
+                json.dump(pending, handle)
+            if os.path.exists(result_path):
+                os.remove(result_path)
+            command = ['singularity', 'exec']
+            for directory in sorted({output, os.path.dirname(helper)} |
+                                    {os.path.dirname(job['sdf']) for job in pending}):
+                command.extend(['--bind', directory])
+            command.extend([sif, 'python', helper, manifest, inner_script, result_path])
+            run_cmd(shlex.join(command), cwd=output)
+            if not os.path.isfile(result_path):
+                continue
+            with open(result_path) as handle:
+                statuses = json.load(handle)
+            if set(statuses) != {job['name'] for job in pending}:
+                raise ValueError('Incomplete conformer conversion status manifest')
+            for job in pending:
+                path = os.path.join(output, job['name'] + '.params')
+                if statuses[job['name']] is True and os.path.isfile(path) and os.path.getsize(path) > 0:
+                    fixed = fix_params_spacing(path)
+                    if fixed:
+                        successful[job['name']] = fixed
+    print(f"  Single-container conversion: {len(successful)}/{len(jobs)} conformers "
+          f"in {time.monotonic()-started:.2f}s", flush=True)
+    return [successful.get(job['name']) for job in jobs]
 
 # ---------------------------------------------------------------------------
 # Condensed params extraction

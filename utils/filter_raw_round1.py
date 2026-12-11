@@ -16,7 +16,11 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compact_round1 import read_compact_rows
 
 
 def batch_files(batches_dir):
@@ -55,6 +59,27 @@ def scan_batch(batch_id, tmp_root, names, ordered_names, min_motif_ratio):
     seen = {}
     counts = dict(csv_files=0, empty_csv_files=0, missing_raw_confirmed_empty=0, placement_rows=0,
                   qualified_rows=0, invalid_rows=0)
+    archived = read_compact_rows(root, 'raw')
+    if archived is not None:
+        counts['compacted_batches'] = 1
+        # Match the original directory traversal, including equal-score ties.
+        for row in sorted(archived, key=lambda r: (r['ligand_id'], r['anchor_residue'])):
+            ligand = row['ligand_id']
+            base = ligand if ligand in names else next((n for n in ordered_names if n in ligand), ligand)
+            counts['placement_rows'] += 1
+            try:
+                score, motif, ddg = (float(row[k]) for k in ('total', 'real_motif_ratio', 'ddg'))
+                if not all(math.isfinite(v) for v in (score, motif, ddg)):
+                    raise ValueError('Non-finite score')
+            except (KeyError, TypeError, ValueError):
+                counts['invalid_rows'] += 1
+                continue
+            if motif <= min_motif_ratio:
+                continue
+            counts['qualified_rows'] += 1
+            if base not in seen or score > seen[base][0]:
+                seen[base] = (score, ligand, motif, ddg)
+        return seen, counts
     with os.scandir(root) as entries:
         ligands = sorted((e.name, e.path) for e in entries
                          if not e.name.startswith('.') and e.is_dir())
@@ -110,7 +135,7 @@ def scan_batch(batch_id, tmp_root, names, ordered_names, min_motif_ratio):
 
 
 def collect(tmp_root, batches_dir, output, max_ligands, min_motif_ratio,
-            workers=24, report=None):
+            workers=6, report=None):
     if workers < 1 or max_ligands < 0:
         raise ValueError('workers must be positive; max_ligands must be nonnegative (0 means all)')
     started = time.monotonic()
@@ -181,7 +206,7 @@ def main():
     parser.add_argument('--report')
     parser.add_argument('--max-ligands', type=int, required=True)
     parser.add_argument('--min-motif-ratio', type=float, required=True)
-    parser.add_argument('--workers', type=int, default=24)
+    parser.add_argument('--workers', type=int, default=6)
     collect(**vars(parser.parse_args()))
 
 

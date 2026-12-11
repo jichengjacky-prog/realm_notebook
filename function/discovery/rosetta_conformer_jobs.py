@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from utils import cache_file_on_node, release_node_cached_files, run_rosetta_discovery_search
+import round2_parameter_cleanup as parameter_cleanup
 
 
 SCORES = ("weighted_scores.csv", "raw_scores.csv")
@@ -84,6 +85,7 @@ def plan_tasks(args, root, state):
     if getattr(args, 'contact_filter', ''):
         signature.append(Path(args.contact_filter).read_text())
     tasks, groups = [], []
+    round1_plans = parameter_cleanup.read_round1_journal(root.parent) if args.round == 1 else {}
     selected_file = getattr(args, 'selected_ligands', '')
     if selected_file:
         if args.round != 2:
@@ -105,6 +107,17 @@ def plan_tasks(args, root, state):
         ligand = params.parent.name
         residues = [mapped[ligand]] if ligand in mapped else anchors
         pending = [residue for residue in residues if not (params.parent / residue / "raw_scores.csv").is_file()]
+        cleanup_receipt = params.parent / parameter_cleanup.RECEIPT
+        if cleanup_receipt.exists():
+            receipt = json.loads(cleanup_receipt.read_text())
+            if receipt['max_ddg'] != float(args.ddg) or pending:
+                raise ValueError(f'Rebuild the original ensemble before redocking pruned conformers: {params.parent}')
+        if ligand in round1_plans:
+            receipt = round1_plans[ligand]
+            if receipt['max_ddg'] != float(args.ddg) or pending:
+                raise ValueError(f'Rebuild the original ensemble before redocking pruned conformers: {params.parent}')
+            parameter_cleanup.prune_round1_ligand(params.parent, residues, args.ddg,
+                                                 root.parent.parent / '.conformer_publication')
         if not pending:
             continue
         names = parameter_names(params)
@@ -162,14 +175,18 @@ def placement_name(value, shard):
     return f"{path.stem[:split]}_part{shard}{path.stem[split:]}{path.suffix}"
 
 
-def collect_scores(work, keep_pose, shard, contact_filter=None, params_dir=None):
+def collect_scores(work, keep_pose, shard, contact_filter=None, params_dir=None, ddg_cleanup=None):
     result = {}
+    if keep_pose:
+        result['round2'] = True
     for name in SCORES:
         with (work / name).open(newline="") as handle:
             reader = csv.DictReader(handle)
             if not reader.fieldnames or not {"file", "total"}.issubset(reader.fieldnames):
                 raise ValueError(f"Invalid Rosetta score file {work / name}")
             result[name] = [reader.fieldnames, list(reader)]
+    if ddg_cleanup is not None:
+        result['ddg_evidence'] = parameter_cleanup.capture_ddg(work, **ddg_cleanup)
     if contact_filter:
         from placement_contact_filter import filter_scores
         filter_scores(work, result, params_dir, contact_filter)
@@ -195,6 +212,7 @@ def collect_scores(work, keep_pose, shard, contact_filter=None, params_dir=None)
 def publish_scores(destination, results):
     """Publish canonical per-anchor output, with the resume marker written last."""
     destination.mkdir(parents=True, exist_ok=True)
+    evidence = parameter_cleanup.merge_evidence(results)
     poses = [result["pose"] for result in results if "pose" in result]
     if poses:
         _, name, encoded = max(poses, key=lambda pose: pose[0])
@@ -209,13 +227,33 @@ def publish_scores(destination, results):
             for result in results:
                 for row in result[name][1]:
                     writer.writerow({**row, "file": str(destination / row["file"])})
+        if name == 'raw_scores.csv':
+            if evidence is not None:
+                evidence['score_sha256'] = {
+                    'raw_scores.csv': parameter_cleanup.digest(staged),
+                    'weighted_scores.csv': parameter_cleanup.digest(destination / 'weighted_scores.csv'),
+                }
+                if not all(result.get('round1') for result in results):
+                    parameter_cleanup.save(destination / parameter_cleanup.EVIDENCE, evidence)
+            elif any(result.get('round2') for result in results):
+                (destination / parameter_cleanup.EVIDENCE).unlink(missing_ok=True)
         staged.replace(destination / name)
+    return evidence
+
+
+def cleanup_enabled(config):
+    # Older in-memory controllers wrote ddg_cleanup=False for round 1 because
+    # cleanup was then round-2-only. New workers adopt it without a restart;
+    # the explicit opt-out remains authoritative for both rounds.
+    return (not config.get('keep_failed_conformer_params', False)
+            and (config['round'] == 1 or config.get('ddg_cleanup', True)))
 
 
 def dock_task(task, config, sif, motifs):
     ligand = Path(config["root"]) / task["ligand"]
     part = Path(task["part"]) if task["part"] else None
     results = read_part(part) if part and part.is_file() else {}
+    proofs = {}
     with tempfile.TemporaryDirectory(prefix="rosetta-conformers-", dir="/tmp") as scratch:
         work = Path(scratch)
         params = ligand / "test_params"
@@ -236,13 +274,20 @@ def dock_task(task, config, sif, motifs):
             ):
                 raise RuntimeError(f"Rosetta failed for {ligand.name} anchor {anchor}")
             result = collect_scores(output, config["round"] == 2, shard,
-                                    config.get('contact_filter'), params)
+                                    config.get('contact_filter'), params,
+                                    dict(ligand=task['ligand'], names=task['names'], cutoff=config['ddg'])
+                                    if cleanup_enabled(config) else None)
+            if config['round'] == 1:
+                result['round1'] = True
             if part:
                 results[anchor] = result
                 write_part(part, results)
             else:
-                publish_scores(destination, [result])
+                proofs[anchor] = publish_scores(destination, [result])
             shutil.rmtree(output)
+    if config['round'] == 1 and not part and cleanup_enabled(config):
+        parameter_cleanup.prune_round1_ligand(ligand, config['anchors'].split(','), config['ddg'],
+                                             ligand.parent.parent.parent / '.conformer_publication', proofs)
 
 
 def handle_termination(signum, frame):
@@ -331,9 +376,10 @@ def submit_jobs(args, state, arrays, manifest, diary, deadline):
         print(f"Submitted {name}[1-{size}] on {queue} as {match[1]}", flush=True)
 
 
-def finish_groups(root, groups):
+def finish_groups(root, groups, args=None):
     for group in groups:
         ligand = root / group[0]["ligand"]
+        proofs = {}
         for anchor in group[0]["anchors"]:
             destination = ligand / anchor
             if (destination / "raw_scores.csv").is_file():
@@ -344,7 +390,13 @@ def finish_groups(root, groups):
                 if not part or not Path(part).is_file() or anchor not in (data := read_part(part)):
                     raise RuntimeError(f"Missing Rosetta results for {ligand.name} anchor {anchor}")
                 results.append(data[anchor])
-            publish_scores(destination, results)
+            proofs[anchor] = publish_scores(destination, results)
+        if args is not None and args.round == 1 and not getattr(args, 'keep_failed_conformer_params', False):
+            # Unsharded ligands are cleaned by their worker, including workers
+            # launched by already-running older controllers.
+            if any(task['part'] for task in group):
+                parameter_cleanup.prune_round1_ligand(ligand, args.anchors.split(','), args.ddg,
+                                                     root.parent.parent / '.conformer_publication', proofs)
 
 
 def controller(args):
@@ -366,12 +418,15 @@ def controller(args):
             settings = {**vars(args), "root": str(root), "done": str(args.done), "batches": str(args.batches)}
             settings['contact_filter'] = (json.loads(Path(args.contact_filter).read_text())
                                           if getattr(args, 'contact_filter', '') else None)
+            settings['ddg_cleanup'] = not getattr(args, 'keep_failed_conformer_params', False)
             with tempfile.NamedTemporaryFile(dir=state, suffix=".jsonl", delete=False) as handle:
                 manifest = Path(handle.name)
                 arrays = write_manifest(handle, settings, jobs, args.array_size)
             submit_jobs(args, state, arrays, manifest, diary, deadline)
             wait_for_jobs(set(diary.read_text().splitlines()), deadline)
-        finish_groups(root, groups)
+        finish_groups(root, groups, args)
+        if args.round == 2 and not getattr(args, 'keep_failed_conformer_params', False):
+            parameter_cleanup.prune_batch(args, root, best_anchors(batch, args.batches))
         shutil.rmtree(state)
         args.done.touch()
 
@@ -390,6 +445,8 @@ def main():
     run = subparsers.add_parser("worker")
     submit.add_argument('--contact-filter', default='')
     submit.add_argument('--selected-ligands', default='')
+    submit.add_argument('--keep-failed-conformer-params', action='store_true',
+                        help='Disable default parameter cleanup after verified docking DDG evidence')
     run.add_argument("manifest", type=Path)
     run.add_argument("offset", type=int)
     options = parser.parse_args()

@@ -54,6 +54,10 @@ rule generate_conformers:
     params:
         batch_worker = BATCH_WORKER,
         batch_worker_script = os.path.join(REALM_LOCATION, "function", "discovery", "generate_batch_conformers.py"),
+        native_converter = CDPKIT_NATIVE_CONVERTER,
+        native_build = os.path.join(REALM_LOCATION, "function", "discovery", "native", "build.sh"),
+        publish_slots = int(config.get("cdpkit_publish_slots", 6)),
+        publish_lock_dir = os.path.join(TMP_ROOT, ".conformer_publication"),
         selected_file = lambda wildcards: os.path.join(SELECTED_BATCHES, "batch_" + wildcards.batch_id + ".txt") if SELECTED_BATCHES else "",
         realm_location = REALM_LOCATION,
         enamine_path   = ENAMINE_PATH,
@@ -75,12 +79,23 @@ rule generate_conformers:
         set -e
         BATCH_DIR=$(dirname {output.done_flag})
         mkdir -p $BATCH_DIR
+        # Native conversion is the workflow default for both worker modes.
+        # Build only when missing/stale; a failed build keeps the Python path.
+        export SINGULARITYENV_CDPKIT_NATIVE_CONVERTER=0
+        if [ "{params.native_converter}" = "True" ]; then
+            if bash {params.native_build:q} --if-needed; then
+                export SINGULARITYENV_CDPKIT_NATIVE_CONVERTER=1
+            else
+                echo "Native converter build unavailable; using Python conversion"
+            fi
+        fi
         if [ "{params.batch_worker}" = "True" ]; then
             exec {params.python_bin:q} -u {params.batch_worker_script:q} \
                 --batch-dir "$BATCH_DIR" --batch-file {input.batch_file:q} \
                 --top-list {input.top_list:q} --selected-file={params.selected_file:q} \
                 --realm {params.realm_location:q} --enamine {params.enamine_path:q} \
                 --num-conformers {params.num_conformers} --sif={params.sif_conformator:q} \
+                --publish-slots {params.publish_slots} --publish-lock-dir {params.publish_lock_dir:q} \
                 --ready {output.test_params_done:q} --done {output.done_flag:q} > {log:q} 2>&1
         fi
         # NOTE: this used to be: rm -rf "$BATCH_DIR"/round1

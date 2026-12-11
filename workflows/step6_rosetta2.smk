@@ -63,7 +63,9 @@ rule all:
 
 
 rule rosetta_discovery_round2:
-    """Run Rosetta discovery with CDPKit-generated conformers and wait for its arrays."""
+    """Dock all conformer shards, publish scores and native DDG evidence, then
+    prune failed conformer parameters before marking the batch complete.
+    Passing-DDG and saved-pose parameters survive; shared cleanup I/O is capped."""
     input:
         confs_done       = os.path.join(TMP_ROOT, "batch_{batch_id}", "conformers_generated.done"),
         test_params_done = os.path.join(TMP_ROOT, "batch_{batch_id}", ".round2_ready"),

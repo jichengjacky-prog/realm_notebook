@@ -22,6 +22,9 @@ SNAKEMAKE_BIN   = config.get("snakemake_bin",   "snakemake")
 
 # ── Algorithm parameters ─────────────────────────────────────────────────
 NUM_CONFORMERS  = config.get("num_conformers",  400)
+CDPKIT_NATIVE_CONVERTER = config.get("cdpkit_native_converter", True)
+if type(CDPKIT_NATIVE_CONVERTER) is not bool:
+    raise ValueError("cdpkit_native_converter must be a YAML boolean")
 TOP_N           = config.get("top_n",           10)
 BATCH_SIZE      = config.get("batch_size",      10)
 MAX_LIGANDS     = config.get("max_ligands",     10)
@@ -170,6 +173,12 @@ if SCORE_ARRAY_MAX < 1 or not 1 <= SCORE_ARRAY_CONCURRENCY <= SCORE_ARRAY_MAX:
     raise ValueError("Expected 1 <= score_array_concurrency <= score_array_max")
 # Give up (and fail the slice) if the arrays have not drained after this long.
 SCORE_MAX_WAIT_HOURS = int(config.get("score_max_wait_hours", 160))
+SCORE_SERIALIZE_ARRAYS = config.get("score_serialize_arrays", False)
+if not isinstance(SCORE_SERIALIZE_ARRAYS, bool):
+    raise ValueError("score_serialize_arrays must be true or false")
+SCORE_ROUND2_SOURCE = config.get("score_round2_source", "placements")
+if SCORE_ROUND2_SOURCE not in ("placements", "published"):
+    raise ValueError("score_round2_source must be placements or published")
 
 # Shell for the step 3 / step 7 slice controller.  `__ROUND__` is the Rosetta
 # round number (1 or 2) and `__STEP__` is only used in log lines.  Braces that
@@ -187,6 +196,75 @@ _SCORE_SLICE_SHELL = r"""
 
         ROUND="__ROUND__"
         TMP_DIR="{params.tmp_root}"
+        SERIALIZE_ARRAYS=__SERIALIZE_ARRAYS__
+        wait_for_score_arrays() {{
+        echo "[__STEP__] waiting for ${{#ARRAY_JOB_IDS[@]}} array job(s), up to {params.max_wait_hours}h..."
+        WAIT_START=$(date +%s)
+        ALL_FINISHED=0
+        CLEAN_CHECK=0
+        while true; do
+            NOW=$(date +%s)
+            ELAPSED_HRS=$(( (NOW - WAIT_START) / 3600 ))
+            if [ "$ELAPSED_HRS" -ge {params.max_wait_hours} ]; then
+                echo "WARNING: maximum wait time ({params.max_wait_hours}h) exceeded — breaking out"
+                break
+            fi
+
+            STILL_RUNNING=0
+            for ARRAY_JID in "${{ARRAY_JOB_IDS[@]}}"; do
+                # Query by positional job id: `bjobs -J <numeric-id>` matches
+                # job NAMES only on this cluster and silently returns nothing.
+                # An empty reply means no live element (all DONE/EXIT or aged
+                # out), which must not keep the controller waiting forever —
+                # hence the two-consecutive-clean-polls guard below.
+                ELEM_STATUS=0
+                ELEM_STATS=$(bjobs -o "stat" -noheader "$ARRAY_JID" 2>&1) || ELEM_STATUS=$?
+                if [ "$ELEM_STATUS" -ne 0 ] && ! printf '%s\n' "$ELEM_STATS" | grep -qiE '^No (unfinished |matching )?job found|^Job <[0-9]+> is not found'; then
+                    echo "WARNING: bjobs failed while checking array $ARRAY_JID: $ELEM_STATS"
+                    STILL_RUNNING=1
+                elif printf '%s\n' "$ELEM_STATS" | grep -qE 'RUN|PEND|WAIT|USUSP|PSUSP|SSUSP|UNKWN|ZOMBI'; then
+                    STILL_RUNNING=1
+                fi
+            done
+
+            if [ "$STILL_RUNNING" -eq 0 ]; then
+                CLEAN_CHECK=$(( CLEAN_CHECK + 1 ))
+                if [ "$CLEAN_CHECK" -ge 2 ]; then
+                    ALL_FINISHED=1
+                    break
+                fi
+            else
+                CLEAN_CHECK=0
+            fi
+            sleep 30
+        done
+
+        if [ "$ALL_FINISHED" -ne 1 ]; then
+            echo "ERROR: wait loop ended before every array finished — NOT marking slice done"
+            return 1
+        fi
+
+        }}
+        if [ "$SERIALIZE_ARRAYS" = true ]; then
+            # This lock spans execution, not only submission. It also protects
+            # old masters that launch multiple scoring slices concurrently.
+            exec 8>>"$TMP_DIR/.score_execution.lock"
+            if [ -O "$TMP_DIR/.score_execution.lock" ]; then
+                chmod g+rw "$TMP_DIR/.score_execution.lock" || exit 1
+            fi
+            flock -x 8 || exit 1
+            ACTIVE_ARRAY_FILE="$TMP_DIR/.score_active_array.id"
+            if [ -s "$ACTIVE_ARRAY_FILE" ]; then
+                ACTIVE_ARRAY_ID=$(cat "$ACTIVE_ARRAY_FILE")
+                if ! [[ "$ACTIVE_ARRAY_ID" =~ ^[0-9]+$ ]]; then
+                    echo "ERROR: invalid saved scoring array id"; exit 1
+                fi
+                ARRAY_JOB_IDS=("$ACTIVE_ARRAY_ID")
+                # A previous controller may have died with live children.
+                wait_for_score_arrays || exit 1
+                : > "$ACTIVE_ARRAY_FILE"
+            fi
+        fi
         # A fresh list belongs to this controller invocation for its lifetime.
         # Never let a retry replace or append to a list used by older arrays.
         LIST_FILE=$(mktemp "$TMP_DIR/.score_round${{ROUND}}_slice_{params.slice_tag}.XXXXXX.pending.txt")
@@ -267,6 +345,7 @@ _SCORE_SLICE_SHELL = r"""
                 -R "{params.host_select}rusage[mem={params.child_mem_mb}]" \
                 "{params.python_bin}" "{params.score_script}" \
                     --round "$ROUND" \
+                    --round2-score-source __ROUND2_SCORE_SOURCE__ \
                     --batch-list "$LIST_FILE" \
                     --offset "$OFFSET" \
                     --batches-per-task "$BATCHES_PER_TASK" \
@@ -286,53 +365,19 @@ _SCORE_SLICE_SHELL = r"""
             LAST_BATCH=$(sed -n "$(( OFFSET + BATCH_TAKE ))p" "$LIST_FILE")
             echo "[__STEP__] submitted $JOB_NAME[1-$TAKE]%{params.array_concurrency} ($ARRAY_JOB_ID): $BATCH_TAKE batches, up to $BATCHES_PER_TASK per task, batches $FIRST_BATCH..$LAST_BATCH"
             OFFSET=$(( OFFSET + BATCH_TAKE ))
+            if [ "$SERIALIZE_ARRAYS" = true ]; then
+                printf '%s\n' "$ARRAY_JOB_ID" > "$ACTIVE_ARRAY_FILE" || exit 1
+                if [ -O "$ACTIVE_ARRAY_FILE" ]; then
+                    chmod g+rw "$ACTIVE_ARRAY_FILE" || exit 1
+                fi
+                wait_for_score_arrays || exit 1
+                : > "$ACTIVE_ARRAY_FILE"
+                ARRAY_JOB_IDS=()
+            fi
         done
 
-        # ── Wait for the arrays (same polling convention as step 2/5/6) ───
-        echo "[__STEP__] waiting for ${{#ARRAY_JOB_IDS[@]}} array job(s), up to {params.max_wait_hours}h..."
-        WAIT_START=$(date +%s)
-        ALL_FINISHED=0
-        CLEAN_CHECK=0
-        while true; do
-            NOW=$(date +%s)
-            ELAPSED_HRS=$(( (NOW - WAIT_START) / 3600 ))
-            if [ "$ELAPSED_HRS" -ge {params.max_wait_hours} ]; then
-                echo "WARNING: maximum wait time ({params.max_wait_hours}h) exceeded — breaking out"
-                break
-            fi
-
-            STILL_RUNNING=0
-            for ARRAY_JID in "${{ARRAY_JOB_IDS[@]}}"; do
-                # Query by positional job id: `bjobs -J <numeric-id>` matches
-                # job NAMES only on this cluster and silently returns nothing.
-                # An empty reply means no live element (all DONE/EXIT or aged
-                # out), which must not keep the controller waiting forever —
-                # hence the two-consecutive-clean-polls guard below.
-                ELEM_STATUS=0
-                ELEM_STATS=$(bjobs -o "stat" -noheader "$ARRAY_JID" 2>&1) || ELEM_STATUS=$?
-                if [ "$ELEM_STATUS" -ne 0 ] && ! printf '%s\n' "$ELEM_STATS" | grep -qiE '^No (unfinished |matching )?job found'; then
-                    echo "WARNING: bjobs failed while checking array $ARRAY_JID: $ELEM_STATS"
-                    STILL_RUNNING=1
-                elif printf '%s\n' "$ELEM_STATS" | grep -qE 'RUN|PEND|WAIT|USUSP|PSUSP|SSUSP|UNKWN|ZOMBI'; then
-                    STILL_RUNNING=1
-                fi
-            done
-
-            if [ "$STILL_RUNNING" -eq 0 ]; then
-                CLEAN_CHECK=$(( CLEAN_CHECK + 1 ))
-                if [ "$CLEAN_CHECK" -ge 2 ]; then
-                    ALL_FINISHED=1
-                    break
-                fi
-            else
-                CLEAN_CHECK=0
-            fi
-            sleep 30
-        done
-
-        if [ "$ALL_FINISHED" -ne 1 ]; then
-            echo "ERROR: wait loop ended before every array finished — NOT marking slice done"
-            exit 1
+        if [ "$SERIALIZE_ARRAYS" != true ]; then
+            wait_for_score_arrays || exit 1
         fi
 
         # ── Verify: every pending batch must now have a scores CSV ────────
@@ -359,7 +404,10 @@ _SCORE_SLICE_SHELL = r"""
 
 def score_slice_shell(round_num, step_label):
     """Shell for a scoring slice controller (see _SCORE_SLICE_SHELL above)."""
-    return _SCORE_SLICE_SHELL.replace("__ROUND__", str(round_num)).replace("__STEP__", step_label)
+    return (_SCORE_SLICE_SHELL.replace("__ROUND__", str(round_num))
+            .replace("__STEP__", step_label)
+            .replace("__ROUND2_SCORE_SOURCE__", SCORE_ROUND2_SOURCE)
+            .replace("__SERIALIZE_ARRAYS__", str(SCORE_SERIALIZE_ARRAYS).lower()))
 
 
 def score_ready_batch_ids(batch_ids, upstream_flag):
